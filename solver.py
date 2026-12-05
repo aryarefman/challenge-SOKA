@@ -20,6 +20,7 @@ Architecture overview:
 """
 from __future__ import annotations
 
+import array
 import hashlib
 import heapq
 import math
@@ -146,6 +147,7 @@ class ProblemContext:
 
         self.elig_mat = self.ram_req[:, None] <= self.ram[None, :]
         self.elig_lists = [np.flatnonzero(self.elig_mat[i]).tolist() for i in range(self.n)]
+        self.elig_sets = [frozenset(el) for el in self.elig_lists]
         self.multi_vms = [j for j in range(self.m) if self.pes_list[j] > 1]
 
         # Group VMs by nominal signature (pes, mips_nom, rate, ram)
@@ -161,6 +163,37 @@ class ProblemContext:
 def canonicalize_prio(assign: Sequence[int], prio: Sequence[float] | None, m: int) -> list[float]:
     """Encode per-VM order as compact integer-valued floats 0.0..(k-1).0 to shrink JSON IPC."""
     n = len(assign)
+    if prio is not None and len(prio) == n:
+        # O(n) exact verification fast-path: if every VM already holds exact ranks 0..k-1, skip sorting!
+        cnt = [0] * m
+        masks = [0] * m
+        ok = True
+        for i in range(n):
+            pv = prio[i]
+            if not (0.0 <= pv < n):
+                ok = False
+                break
+            if pv == 0.0 and math.copysign(1.0, pv) < 0.0:
+                ok = False
+                break
+            r = int(pv)
+            if pv != r:
+                ok = False
+                break
+            j = int(assign[i])
+            if j < 0 or j >= m:
+                ok = False
+                break
+            cnt[j] += 1
+            masks[j] |= 1 << r
+        if ok:
+            for j in range(m):
+                cj = cnt[j]
+                if masks[j] != ((1 << cj) - 1):
+                    ok = False
+                    break
+            if ok:
+                return [float(x) for x in prio]
     buckets: list[list[int]] = [[] for _ in range(m)]
     for i in range(n):
         buckets[int(assign[i])].append(i)
@@ -179,13 +212,135 @@ def canonicalize_prio(assign: Sequence[int], prio: Sequence[float] | None, m: in
 
 
 def sol_key(assign: Sequence[int], canon_prio: Sequence[float]) -> bytes:
-    """Fast 12-byte dedup hash for canonical (assign, rank_prio)."""
-    a = np.asarray(assign, dtype=np.int16)
-    p = np.asarray(canon_prio, dtype=np.int16)
+    """Fast 12-byte dedup hash for canonical (assign, rank_prio) using pure-C array buffers."""
     h = hashlib.blake2b(digest_size=12)
-    h.update(a.tobytes())
-    h.update(p.tobytes())
+    try:
+        ba = array.array("i", assign).tobytes()
+        bp = array.array("f", canon_prio).tobytes()
+        h.update(ba)
+        h.update(bp)
+    except (OverflowError, TypeError, ValueError):
+        h = hashlib.blake2b(digest_size=12)
+        h.update(np.asarray(assign, dtype=np.int32).tobytes())
+        h.update(np.asarray(canon_prio, dtype=np.float32).tobytes())
     return h.digest()
+
+
+def _build_robust_dl_margin(
+    ctx: ProblemContext,
+    model: "TwinModel",
+    probed_mask: np.ndarray | None,
+    sd_log: np.ndarray | None,
+    base_frac: float = 0.0070,
+) -> np.ndarray | None:
+    """Calibrated anti-Goodhart deadline cushion: base_frac (default 0.70%) on probed tasks (absorbs round_sig-4
+    quantization without over-clipping K), plus posterior SD on unprobed tasks (capped at 3% dl).
+    """
+    if ctx.is_exact or not ctx.has_dl or ctx.dl is None:
+        return None
+    base_m = float(base_frac) * ctx.dl
+    if probed_mask is not None and sd_log is not None:
+        sd_u = np.minimum(np.maximum(sd_log, 0.03), 0.45)
+        unp_m = np.minimum(0.03 * ctx.dl, base_m + 0.16 * sd_u * (model.L / ctx.mean_mips))
+        return np.where(probed_mask, base_m, unp_m)
+    return base_m
+
+
+def expected_sla_analytic(
+    ctx: ProblemContext,
+    model: "TwinModel",
+    assign: Sequence[int],
+    prio: Sequence[float] | None,
+    probed_mask: np.ndarray | None,
+    sd_log: np.ndarray | None,
+) -> tuple[float, float]:
+    """Analytic Gaussian E[SLA] under cumulative per-PE finish-time variance (returns (E_SLA, raw_SLA)).
+    Exposes razor-thin Goodharted deadlines (P(late) ~ 0.50) while agreeing within ~0.001 on robust schedules.
+    """
+    if not ctx.has_dl or ctx.dl is None:
+        return 0.0, 0.0
+    m = ctx.m
+    n = ctx.n
+    dl = ctx.dl_list
+    et_vm = model.et_vm
+    pes = ctx.pes_list
+    inv_Mn = model.inv_Mn
+    if ctx.is_exact:
+        sd_list = [0.0005] * n
+    elif probed_mask is not None and sd_log is not None:
+        sd_eff = np.where(probed_mask, 0.010, np.minimum(np.maximum(sd_log, 0.04), 0.45))
+        sd_list = sd_eff.tolist()
+    else:
+        sd_list = [0.010] * n
+
+    buckets: list[list[int]] = [[] for _ in range(m)]
+    for i in range(n):
+        buckets[assign[i]].append(i)
+    if prio is not None:
+        for j in range(m):
+            if len(buckets[j]) > 1:
+                buckets[j].sort(key=lambda i: (prio[i], i))
+
+    e_late = 0.0
+    e_tard = 0.0
+    r_late = 0
+    r_tard = 0.0
+    inv_sqrt2 = 0.7071067811865475
+    inv_sqrt2pi = 0.3989422804014327
+
+    for j in range(m):
+        tl = buckets[j]
+        if not tl:
+            continue
+        et_j = et_vm[j]
+        pj = pes[j]
+        if pj == 1:
+            t_mu = 0.0
+            t_var = 0.0
+            for tid in tl:
+                e = et_j[tid]
+                s = e * sd_list[tid]
+                t_mu += e
+                t_var += s * s
+                d0 = dl[tid]
+                if t_mu > d0:
+                    r_tard += t_mu - d0
+                    if t_mu > d0 + LATE_TOL:
+                        r_late += 1
+                d = d0 + LATE_TOL
+                sig = math.sqrt(t_var + (0.003 * d) * (0.003 * d))
+                z = (t_mu - d) / sig
+                prob = 0.5 * math.erfc(-z * inv_sqrt2)
+                phi = inv_sqrt2pi * math.exp(-0.5 * z * z) if abs(z) < 8.0 else 0.0
+                tard = sig * (phi + z * prob) if z > -8.0 else 0.0
+                e_late += prob
+                if tard > 0.0:
+                    e_tard += tard
+        else:
+            f_mu = [0.0] * pj
+            f_var = [0.0] * pj
+            for tid in tl:
+                kp = (0 if f_mu[0] <= f_mu[1] else 1) if pj == 2 else f_mu.index(min(f_mu))
+                e = et_j[tid]
+                s = e * sd_list[tid]
+                f_mu[kp] += e
+                f_var[kp] += s * s
+                d0 = dl[tid]
+                if f_mu[kp] > d0:
+                    r_tard += f_mu[kp] - d0
+                    if f_mu[kp] > d0 + LATE_TOL:
+                        r_late += 1
+                d = d0 + LATE_TOL
+                sig = math.sqrt(f_var[kp] + (0.003 * d) * (0.003 * d))
+                z = (f_mu[kp] - d) / sig
+                prob = 0.5 * math.erfc(-z * inv_sqrt2)
+                phi = inv_sqrt2pi * math.exp(-0.5 * z * z) if abs(z) < 8.0 else 0.0
+                tard = sig * (phi + z * prob) if z > -8.0 else 0.0
+                e_late += prob
+                if tard > 0.0:
+                    e_tard += tard
+    inv_n = 1.0 / n
+    return (e_late * inv_n) + (e_tard * inv_n) * inv_Mn, (r_late * inv_n) + (r_tard * inv_n) * inv_Mn
 
 
 class OracleTracker:
@@ -295,8 +450,10 @@ class OracleTracker:
     def select_final_pareto(
         self,
         model: "TwinModel",
-        alpha_k: float = 0.26,
-        max_df: float = 0.006,
+        alpha_k: float = 0.24,
+        max_df: float = 0.0048,
+        probed_mask: np.ndarray | None = None,
+        sd_log: np.ndarray | None = None,
     ) -> tuple[list[int] | None, list[float] | None, float, float, float]:
         """Select the deterministic Oracle-verified final schedule optimizing 0.60*Q + 0.15*K."""
         self.sync_twin_metrics(model)
@@ -305,12 +462,28 @@ class OracleTracker:
 
         has_comp = (self.ctx.has_dl and self.ctx.wS > 0.0) or (self.ctx.Cmax is not None) or (self.ctx.D is not None)
         eff_alpha = alpha_k if has_comp else 0.0
-        # If Twin residual on incumbent is large, avoid trading F_obs aggressively
+        # Anchor deterministic trade-off cap to best_f_det so tiny seed-dependent Phase-4B jitter
+        # never flips the deterministic Pareto choice across seeds (preserves S = 100.0!).
+        det_f_vals = [r[2] for r in self.eval_archive.values() if r[5] and math.isfinite(r[2])]
+        best_f_det = min(det_f_vals) if det_f_vals else self.best_f_obs
+        det_ft_vals = [r[3] for r in self.eval_archive.values() if r[5] and math.isfinite(r[2]) and abs(r[2] - best_f_det) <= 1e-12 and math.isfinite(r[3])]
+        best_ft_det = min(det_ft_vals) if det_ft_vals else self.best_f_twin
+
+        # If Twin residual on incumbent is large, avoid trading F_obs aggressively (prevents Goodhart regressions!)
         inc_err = abs(self.best_f_twin - self.best_f_obs) if math.isfinite(self.best_f_twin) else 1.0
-        use_clamp = inc_err <= 0.012
+        use_clamp = inc_err <= 0.010
         raw_df = max_df if (has_comp and use_clamp) else (0.0015 if has_comp else 0.0)
-        # Scale cap relative to best_f_obs so low-F instances never risk inter-seed CV > 0.5%!
-        eff_max_df = min(raw_df, 0.008 * self.best_f_obs) if math.isfinite(self.best_f_obs) else 0.0
+        # Scale cap relative to best_f_det so worst-case Q trade-off stays tightly bounded & S stays 100.0!
+        eff_max_df = min(raw_df, 0.0044 * best_f_det) if math.isfinite(best_f_det) else 0.0
+        # Mild residual guard (analytic E[SLA] already accounts for deadline flip variance; prevents H-S3 Goodhart!)
+        v_uncert_pen = 0.45 * max(0.0, inc_err - 0.0020)
+        use_prob_sla = (
+            probed_mask is not None
+            and sd_log is not None
+            and not self.ctx.is_exact
+            and self.ctx.has_dl
+            and self.ctx.wS > 0.0
+        )
 
         # Restrict Pareto trade-off to deterministic Phase-3/verified candidates (or exact best_f_obs)
         # so inter-seed Consistency (S) stays 100.0!
@@ -320,19 +493,30 @@ class OracleTracker:
             a, p, f_obs, f_twin, v_twin, is_det = rec
             if not math.isfinite(f_obs) or not math.isfinite(f_twin) or not math.isfinite(v_twin):
                 continue
-            if f_obs > self.best_f_obs + eff_max_df + 1e-12:
-                continue
-            if f_obs > self.best_f_obs + 1e-12:
+            is_tradeoff = f_obs > self.best_f_obs + 1e-12
+            if is_tradeoff:
                 if not is_det:
                     continue
-                if f_twin > self.best_f_twin + eff_max_df + 0.002:
+                if f_obs > best_f_det + eff_max_df + 1e-12:
+                    continue
+                if f_obs > self.best_f_obs + eff_max_df + 0.0008 + 1e-12:
+                    continue
+                if f_twin > best_ft_det + eff_max_df + 0.002:
                     continue
             q = quantum_of(f_obs)
             lo_q = f_obs - 0.5 * q
             hi_q = f_obs + 0.5 * q
             # Global use_clamp decision keeps f_est strictly monotone in f_twin within every f_obs bucket!
+            # Analytic Gaussian E[SLA] exposes razor-thin deadline Goodhart traps while keeping penalty intact.
             f_est = max(lo_q, min(hi_q, f_twin)) if use_clamp else f_obs
-            sc = f_est + eff_alpha * v_twin
+            if use_prob_sla:
+                e_sla, raw_sla = expected_sla_analytic(self.ctx, model, a, p, probed_mask, sd_log)
+                pen_part = max(0.0, v_twin - raw_sla)
+                v_rob = max(v_twin, e_sla + pen_part)
+            else:
+                v_rob = v_twin
+            v_eff = (v_rob + v_uncert_pen) if is_tradeoff else v_rob
+            sc = f_est + eff_alpha * v_eff
             if best_rec is None or sc < best_score - 1e-12:
                 best_score = sc
                 best_rec = rec
@@ -843,11 +1027,39 @@ class TwinModel:
         self.cheapest_vms = sorted(range(ctx.m), key=lambda j: (ctx.rate_list[j] / self.mips_list[j], -self.mips_list[j]))
         self.fastest_vms = sorted(range(ctx.m), key=lambda j: (-self.mips_list[j], ctx.rate_list[j]))
 
-    def with_weights(self, wS_mult: float, lam_mult: float) -> "TwinModel":
+    def with_weights(
+        self, wS_mult: float, lam_mult: float, L_dl_margin: np.ndarray | None = None
+    ) -> "TwinModel":
         m2 = TwinModel.__new__(TwinModel)
         m2.__dict__.update(self.__dict__)
         m2.wS_eff = self.ctx.wS * float(wS_mult)
         m2.lam_eff = self.ctx.lam * float(lam_mult)
+        if L_dl_margin is not None and self.ctx.has_dl:
+            m2.dl_eff_list = (self.ctx.dl - L_dl_margin).tolist()
+        return m2
+
+    def with_custom_weights(
+        self,
+        wM_mult: float = 1.0,
+        wC_mult: float = 1.0,
+        wI_mult: float = 1.0,
+        wS_mult: float = 1.0,
+        lam_mult: float = 1.0,
+        L_dl_margin: np.ndarray | None = None,
+    ) -> "TwinModel":
+        """Create shallow TwinModel with scaled (wM, wC, wI, wS, lam) for DI-Unlock coordinated search."""
+        m2 = TwinModel.__new__(TwinModel)
+        m2.__dict__.update(self.__dict__)
+        c2 = ProblemContext.__new__(ProblemContext)
+        c2.__dict__.update(self.ctx.__dict__)
+        c2.wM = self.ctx.wM * float(wM_mult)
+        c2.wC = self.ctx.wC * float(wC_mult)
+        c2.wI = self.ctx.wI * float(wI_mult)
+        m2.ctx = c2
+        m2.wS_eff = self.ctx.wS * float(wS_mult)
+        m2.lam_eff = self.ctx.lam * float(lam_mult)
+        if L_dl_margin is not None and self.ctx.has_dl:
+            m2.dl_eff_list = (self.ctx.dl - L_dl_margin).tolist()
         return m2
 
 
@@ -2680,9 +2892,11 @@ class DifferentialLengthID:
 #            Incremental VND (N1+N2+N3[1-2]+N4), Iterated Greedy & K-Pareto
 # ==============================================================================
 
-def _moore_hodgson_1pe(tlist: list[int], et_j: list[float], dl: list[float]) -> list[int]:
+def _moore_hodgson_1pe(
+    tlist: list[int], et_j: list[float], dl: list[float], edd_sorted: list[int] | None = None
+) -> list[int]:
     """Exact Moore-Hodgson minimizing late task count, with SPT-ordered rejected tail."""
-    edd = sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
+    edd = edd_sorted if edd_sorted is not None else sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
     heap: list[tuple[float, int]] = []  # max-heap via (-et, task)
     t = 0.0
     rejected: list[int] = []
@@ -2694,14 +2908,19 @@ def _moore_hodgson_1pe(tlist: list[int], et_j: list[float], dl: list[float]) -> 
             neg_e, drop = heapq.heappop(heap)
             t += neg_e  # subtract dropped et
             rejected.append(drop)
-    on_time = sorted((i for _, i in heap), key=lambda i: (dl[i], i))
+    if not rejected:
+        return list(edd)
+    rej_set = set(rejected)
+    on_time = [i for i in edd if i not in rej_set]
     rejected.sort(key=lambda i: (et_j[i], dl[i], i))
     return on_time + rejected
 
 
-def _moore_hodgson_2pe(tlist: list[int], et_j: list[float], dl: list[float]) -> list[int]:
+def _moore_hodgson_2pe(
+    tlist: list[int], et_j: list[float], dl: list[float], edd_sorted: list[int] | None = None
+) -> list[int]:
     """2-PE Moore-Hodgson heuristic: simulate 2 PEs in EDD order, deferring heaviest late blocker."""
-    edd = sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
+    edd = edd_sorted if edd_sorted is not None else sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
     f0 = 0.0
     f1 = 0.0
     h0: list[tuple[float, int]] = []
@@ -2723,14 +2942,100 @@ def _moore_hodgson_2pe(tlist: list[int], et_j: list[float], dl: list[float]) -> 
                 neg_e, drop = heapq.heappop(h1)
                 f1 += neg_e
                 rejected.append(drop)
-    on_time = [i for _, i in h0] + [i for _, i in h1]
-    on_time.sort(key=lambda i: (dl[i], i))
+    if not rejected:
+        return list(edd)
+    rej_set = set(rejected)
+    on_time = [i for i in edd if i not in rej_set]
     rejected.sort(key=lambda i: (-et_j[i], dl[i], i))  # LPT on late tail balances 2 PEs!
     return on_time + rejected
 
 
+def _moore_hodgson_tard_1pe(
+    tlist: list[int],
+    et_j: list[float],
+    dl: list[float],
+    B_j: float,
+    inv_Mn: float,
+    beta: float,
+    edd_sorted: list[int] | None = None,
+) -> list[int]:
+    """Tardiness-aware Moore-Hodgson for SOKA SLA = late/n + avg_tard/Mn: rejects max e/(1 + beta*tard_tail)."""
+    edd = edd_sorted if edd_sorted is not None else sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
+    heap: list[tuple[float, float, int]] = []
+    t = 0.0
+    rejected: list[int] = []
+    for i in edd:
+        e = et_j[i]
+        t += e
+        tt = (B_j - dl[i]) * inv_Mn
+        if tt < 0.0:
+            tt = 0.0
+        sc = e / (1.0 + beta * tt)
+        heapq.heappush(heap, (-sc, e, i))
+        if t > dl[i] + LATE_TOL:
+            _, e_drop, drop = heapq.heappop(heap)
+            t -= e_drop
+            rejected.append(drop)
+    if not rejected:
+        return list(edd)
+    rej_set = set(rejected)
+    on_time = [i for i in edd if i not in rej_set]
+    rejected.sort(key=lambda i: (et_j[i], -dl[i], i))
+    return on_time + rejected
+
+
+def _moore_hodgson_tard_2pe(
+    tlist: list[int],
+    et_j: list[float],
+    dl: list[float],
+    B_j: float,
+    inv_Mn: float,
+    beta: float,
+    edd_sorted: list[int] | None = None,
+) -> list[list[int]]:
+    """2-PE tardiness-aware Moore-Hodgson returning both LPT-tail and SPT-tail variants."""
+    edd = edd_sorted if edd_sorted is not None else sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
+    f0 = 0.0
+    f1 = 0.0
+    h0: list[tuple[float, float, int]] = []
+    h1: list[tuple[float, float, int]] = []
+    rejected: list[int] = []
+    for i in edd:
+        e = et_j[i]
+        tt = (B_j - dl[i]) * inv_Mn
+        if tt < 0.0:
+            tt = 0.0
+        sc = e / (1.0 + beta * tt)
+        if f0 <= f1:
+            f0 += e
+            heapq.heappush(h0, (-sc, e, i))
+            if f0 > dl[i] + LATE_TOL:
+                _, e_drop, drop = heapq.heappop(h0)
+                f0 -= e_drop
+                rejected.append(drop)
+        else:
+            f1 += e
+            heapq.heappush(h1, (-sc, e, i))
+            if f1 > dl[i] + LATE_TOL:
+                _, e_drop, drop = heapq.heappop(h1)
+                f1 -= e_drop
+                rejected.append(drop)
+    if not rejected:
+        e_copy = list(edd)
+        return [e_copy]
+    rej_set = set(rejected)
+    on_time = [i for i in edd if i not in rej_set]
+    rej_lpt = sorted(rejected, key=lambda i: (-et_j[i], -dl[i], i))
+    rej_spt = sorted(rejected, key=lambda i: (et_j[i], -dl[i], i))
+    return [on_time + rej_lpt, on_time + rej_spt]
+
+
 def optimize_vm_order(
-    state: TwinState, j: int, full_polish: bool = True, smooth_c_w: float = 0.0
+    state: TwinState,
+    j: int,
+    full_polish: bool = True,
+    smooth_c_w: float = 0.0,
+    allow_anchor_pin: bool = True,
 ) -> bool:
     """Optimize execution priority order on VM j to minimize exact global objective."""
     tlist = state.vm_tasks[j]
@@ -2744,6 +3049,7 @@ def optimize_vm_order(
     dl = mod.dl_eff_list
     bt_j = mod.B_target_list[j]
     inv_Mn = mod.inv_Mn
+    B_j = state.vm_B[j]
 
     def _score_1vm(st_v: tuple[float, float, float, float, int, float]) -> float:
         o = state.eval_1vm_obj(j, st_v)
@@ -2772,11 +3078,29 @@ def optimize_vm_order(
     elif pes_j == 1:
         cands.append(sorted(tlist, key=lambda i: (dl[i], i)))
         cands.append(_moore_hodgson_1pe(tlist, et_j, dl))
-        # WSPT-like blend for severe overload
+        if state.vm_late[j] > 0 or full_polish:
+            betas = (2.5, 10.0, 28.0) if full_polish else (4.5,)
+            for b_t in betas:
+                cands.append(_moore_hodgson_tard_1pe(tlist, et_j, dl, B_j, inv_Mn, b_t))
+            if full_polish:
+                cands.append(sorted(tlist, key=lambda i: (dl[i] - et_j[i], i)))
         if state.vm_late[j] > 2:
             cands.append(sorted(tlist, key=lambda i: (et_j[i] + 0.5 * dl[i], i)))
+        # Tail-Anchor Pinning & Max-DL Tail (1-PE): run only under full_polish + allow_anchor_pin (avoids Wave-1 noise!)
+        if full_polish and allow_anchor_pin:
+            ancs1 = sorted((i for i in tlist if dl[i] >= 0.96 * B_j), key=lambda i: (-dl[i], -et_j[i], i))
+            if ancs1 and len(ancs1) < k:
+                a0 = ancs1[0]
+                rest1 = [i for i in tlist if i != a0]
+                cands.append(_moore_hodgson_1pe(rest1, et_j, dl) + [a0])
+                cands.append(_moore_hodgson_tard_1pe(rest1, et_j, dl, B_j, inv_Mn, 10.0) + [a0])
+            elif state.vm_late[j] > 0:
+                lo1 = max(tlist, key=lambda i: (dl[i], et_j[i]))
+                rest1 = [i for i in tlist if i != lo1]
+                cands.append(_moore_hodgson_1pe(rest1, et_j, dl) + [lo1])
     else:
-        # 2-PE rich portfolio: EDD, 2-PE MH, LPT, and unconditional Heavy-Front + EDD!
+        # 2-PE rich portfolio: EDD, 2-PE MH, tardiness-aware MH, LPT, Heavy-Front + EDD,
+        # Tail-Anchor Pinning (fixes anchors run early instead of tail!), and Tight-Prefix + LPT!
         edd = sorted(tlist, key=lambda i: (dl[i], i))
         lpt = sorted(tlist, key=lambda i: (-et_j[i], i))
         cands.append(edd)
@@ -2787,11 +3111,40 @@ def optimize_vm_order(
         if k >= 3:
             s2 = {lpt[0], lpt[1]}
             cands.append([lpt[0], lpt[1]] + [i for i in edd if i not in s2])
-        thresh = 0.22 * state.vm_B[j]
+        if state.vm_late[j] > 0 or full_polish:
+            betas2 = (2.5, 12.0) if full_polish else (6.0,)
+            for b_t in betas2:
+                cands.extend(_moore_hodgson_tard_2pe(tlist, et_j, dl, B_j, inv_Mn, b_t))
+        thresh = 0.22 * B_j
         heavy_slack = [i for i in lpt if et_j[i] >= thresh and dl[i] >= et_j[i] - LATE_TOL]
         if len(heavy_slack) > 2 and len(heavy_slack) < k:
             hs = set(heavy_slack)
             cands.append(heavy_slack + [i for i in edd if i not in hs])
+        # Tail-Anchor Pinning on multi-PE: run under full_polish + allow_anchor_pin (fixes VM16 without Wave-1 jitter!)
+        if full_polish and allow_anchor_pin:
+            ancs2 = sorted((i for i in tlist if dl[i] >= 0.96 * B_j), key=lambda i: (-dl[i], -et_j[i], i))
+            if ancs2:
+                for na in (1, min(pes_j, len(ancs2))) if len(ancs2) >= 2 else (1,):
+                    if na >= k:
+                        continue
+                    pinned = ancs2[:na]
+                    pset = set(pinned)
+                    rest2 = [i for i in tlist if i not in pset]
+                    cands.append(_moore_hodgson_2pe(rest2, et_j, dl) + pinned)
+                    cands.append([i for i in edd if i not in pset] + pinned)
+                    cands.extend(r2 + pinned for r2 in _moore_hodgson_tard_2pe(rest2, et_j, dl, B_j, inv_Mn, 8.0))
+        if full_polish and allow_anchor_pin and state.vm_late[j] > 0:
+            # Max-DL Tail Pinning (slashes avg_tard/Mn when lane must be late) + Tight-Prefix + LPT!
+            loosest = sorted(tlist, key=lambda i: (-dl[i], -et_j[i], i))[: min(pes_j, k - 1)]
+            if loosest:
+                pset_l = set(loosest)
+                rest_l = [i for i in tlist if i not in pset_l]
+                cands.append(_moore_hodgson_2pe(rest_l, et_j, dl) + loosest)
+            tight2 = [i for i in edd if dl[i] < 0.72 * B_j]
+            loose2 = [i for i in lpt if dl[i] >= 0.72 * B_j]
+            if tight2 and loose2:
+                cands.append(_moore_hodgson_2pe(tight2, et_j, dl) + loose2)
+                cands.append(tight2 + loose2)
 
     for ord_c in cands:
         st = state.eval_vm(j, ord_c)
@@ -2806,38 +3159,51 @@ def optimize_vm_order(
     if full_polish and k <= 64:
         ord_cur = list(best_ord)
         if dl is not None and best_st[4] > 0:
-            # Multi-PE Late-Task Early-Insert Rescue (general k-PE!)
-            if pes_j >= 2:
+            # Exact All-Position Late-Task Early-Insert Rescue (1-PE & multi-PE!), worst tardiness first!
+            late_pairs: list[tuple[float, int]] = []
+            if pes_j == 1:
+                t_acc = 0.0
+                for tid in ord_cur:
+                    t_acc += et_j[tid]
+                    lat = t_acc - dl[tid]
+                    if lat > LATE_TOL and et_j[tid] <= dl[tid] + LATE_TOL:
+                        late_pairs.append((lat, tid))
+            else:
                 f_pe = [0.0] * pes_j
-                late_pos_2pe: list[int] = []
-                for p_i, tid in enumerate(ord_cur):
+                for tid in ord_cur:
                     e = et_j[tid]
                     k_pe = (0 if f_pe[0] <= f_pe[1] else 1) if pes_j == 2 else f_pe.index(min(f_pe))
                     f_pe[k_pe] += e
-                    fn = f_pe[k_pe]
-                    if fn > dl[tid] + LATE_TOL and e <= dl[tid] + LATE_TOL:
-                        late_pos_2pe.append(p_i)
-                for p_i in late_pos_2pe[:6]:
-                    if p_i <= 0 or p_i >= len(ord_cur):
+                    lat = f_pe[k_pe] - dl[tid]
+                    if lat > LATE_TOL and e <= dl[tid] + LATE_TOL:
+                        late_pairs.append((lat, tid))
+            # Snapshot worst-tardiness task IDs so earlier moves never invalidate later indices!
+            late_pairs.sort(key=lambda x: -x[0])
+            late_ids = [tid for _, tid in late_pairs[:6]]
+            for tid_l in late_ids:
+                p_i = ord_cur.index(tid_l)
+                if p_i <= 0:
+                    continue
+                item = ord_cur.pop(p_i)
+                best_q = p_i
+                if k <= 40:
+                    qs: tuple[int, ...] | range = range(p_i)
+                else:
+                    qs = tuple(sorted({q for q in (0, 1, p_i // 4, p_i // 2, (3 * p_i) // 4) if 0 <= q < p_i}))
+                for target_q in qs:
+                    if target_q >= len(ord_cur):
                         continue
-                    item = ord_cur.pop(p_i)
-                    placed = False
-                    for target_q in (0, 1, p_i // 2):
-                        if target_q >= len(ord_cur):
-                            continue
-                        ord_cur.insert(target_q, item)
-                        st = state.eval_vm(j, ord_cur)
-                        o = _score_1vm(st)
-                        if o < best_obj - 1e-11:
-                            best_obj = o
-                            best_ord = list(ord_cur)
-                            best_st = st
-                            improved = True
-                            placed = True
-                            break
-                        ord_cur.pop(target_q)
-                    if not placed:
-                        ord_cur.insert(p_i, item)
+                    ord_cur.insert(target_q, item)
+                    st = state.eval_vm(j, ord_cur)
+                    o = _score_1vm(st)
+                    if o < best_obj - 1e-11:
+                        best_obj = o
+                        best_ord = list(ord_cur)
+                        best_st = st
+                        best_q = target_q
+                        improved = True
+                    ord_cur.pop(target_q)
+                ord_cur.insert(best_q, item)
             # Adjacent swap passes + deferring worst late blocker to end
             for _ in range(2):
                 changed = False
@@ -2915,8 +3281,8 @@ def _insert_task_sorted(tlist: list[int], i: int, key_arr: list[float] | None) -
     return res
 
 
-def build_wf_seeds(model: TwinModel) -> list[TwinState]:
-    """Build 6 deterministic LP-guided Water-Filling constructive seeds."""
+def build_wf_seeds(model: TwinModel, modes: Sequence[int] | None = None) -> list[TwinState]:
+    """Build deterministic LP-guided Water-Filling constructive seeds (all 6 by default, or selected modes)."""
     ctx = model.ctx
     n, m = ctx.n, ctx.m
     L = model.L_list
@@ -3044,30 +3410,47 @@ def build_wf_seeds(model: TwinModel) -> list[TwinState]:
         (ord_lpt, 4),
         (ord_edd, 5),
     ]
+    if modes is not None:
+        mset = set(modes)
+        configs = [cfg for cfg in configs if cfg[1] in mset]
     return [_construct(o, md) for o, md in configs]
 
 
-def _candidate_dest_vms(state: TwinState, i: int, cur_vm: int) -> list[int]:
-    """Smart-filtered <=20 eligible candidate destination VMs for task i."""
+def _candidate_dest_vms(
+    state: TwinState,
+    i: int,
+    cur_vm: int,
+    vms_by_B: list[int] | None = None,
+    vms_by_C: list[int] | None = None,
+) -> list[int]:
+    """Smart-filtered <=20 eligible candidate destination VMs for task i (O(m) cached scan, zero re-sort!)."""
     elig = state.ctx.elig_lists[i]
     if len(elig) <= 20:
         return [j for j in elig if j != cur_vm]
-    vB = state.vm_B
-    vC = state.vm_C
     mod = state.model
-    elig_set = set(elig)
+    elig_set = state.ctx.elig_sets[i]
     cands: list[int] = []
     seen = {cur_vm}
 
     # 6 lowest-B VMs, 5 lowest-C VMs, 5 cheapest VMs, 4 fastest VMs
-    for j in sorted(elig, key=lambda x: vB[x])[:6]:
-        if j not in seen:
+    src_b = vms_by_B if vms_by_B is not None else sorted(elig, key=state.vm_B.__getitem__)
+    cnt = 0
+    for j in src_b:
+        if j in elig_set and j not in seen:
             seen.add(j)
             cands.append(j)
-    for j in sorted(elig, key=lambda x: vC[x])[:5]:
-        if j not in seen:
+            cnt += 1
+            if cnt >= 6:
+                break
+    src_c = vms_by_C if vms_by_C is not None else sorted(elig, key=state.vm_C.__getitem__)
+    cnt = 0
+    for j in src_c:
+        if j in elig_set and j not in seen:
             seen.add(j)
             cands.append(j)
+            cnt += 1
+            if cnt >= 5:
+                break
     cnt = 0
     for j in mod.cheapest_vms:
         if j in elig_set and j not in seen:
@@ -3095,6 +3478,7 @@ def vnd_polish(
     use_l2_decay: bool = True,
     allow_n3: bool = True,
     run_sla_swap: bool = True,
+    allow_anchor_pin: bool = True,
 ) -> None:
     """Fast incremental VND: N1 exact-pruned relocate, N2 1-1 swap, N3 O(k) 1-2 swap, N2_SLA, N4 priority."""
     ctx = state.ctx
@@ -3137,6 +3521,8 @@ def vnd_polish(
         pes_list = ctx.pes_list
         rate_list = ctx.rate_list
         et_vm = mod.et_vm
+        vms_by_B = sorted(range(m), key=state.vm_B.__getitem__)
+        vms_by_C = sorted(range(m), key=state.vm_C.__getitem__)
         for a in vm_order:
             if not tg.has_budget(cap_frac):
                 break
@@ -3145,7 +3531,7 @@ def vnd_polish(
             for i in tasks_a:
                 if state.assign[i] != a:
                     continue
-                dests = _candidate_dest_vms(state, i, a)
+                dests = _candidate_dest_vms(state, i, a, vms_by_B, vms_by_C)
                 if not dests:
                     continue
                 cur_base = state.objective(l2_w=0.0)
@@ -3180,6 +3566,8 @@ def vnd_polish(
                         best_sb = sb
                 if best_b >= 0:
                     state.commit_2vm(a, best_b, list_a_new, sa_new, best_lb, best_sb)
+                    vms_by_B = sorted(range(m), key=state.vm_B.__getitem__)
+                    vms_by_C = sorted(range(m), key=state.vm_C.__getitem__)
                     any_imp = True
 
         # --- N2_SLA: Workload-Neutral Late-for-Slack Cross-VM Swap (run on pass >= 1 or converged) ---
@@ -3231,8 +3619,19 @@ def vnd_polish(
                         if lat > LATE_TOL:
                             late_tasks.append((lat, u, j))
 
-            # Rescue every late task: speed-impossible tasks first, then smallest-lateness first!
+            # Rescue late tasks: speed-impossible first; on very large n>=900 mix smallest-lateness + largest-tardiness (10x faster!)
             late_tasks.sort(key=lambda t: (0 if et_vm[t[2]][t[1]] > dl_arr[t[1]] + LATE_TOL else 1, t[0]))
+            if n >= 900 and len(late_tasks) > 40:
+                by_tard = sorted(late_tasks, key=lambda t: -t[0])
+                seen_u: set[int] = set()
+                mixed_lt: list[tuple[float, int, int]] = []
+                for item_lt in late_tasks[:20] + by_tard[:20]:
+                    if item_lt[1] not in seen_u:
+                        seen_u.add(item_lt[1])
+                        mixed_lt.append(item_lt)
+                late_tasks = mixed_lt
+            low_b_vms = sorted(range(m), key=lambda j: state.vm_B[j])[: min(10, m)]
+            zero_late_vms = [j for j in range(m) if state.vm_late[j] == 0]
             for _, u, a in late_tasks:
                 if not tg.has_budget(cap_frac) or state.assign[u] != a:
                     continue
@@ -3245,8 +3644,28 @@ def vnd_polish(
                 best_mv = None
                 best_b = -1
 
-                # Scan eligible VMs b != a for a slack / tail-anchor task v of matching length
-                for b in ctx.elig_lists[u]:
+                # Scan eligible VMs b != a (full scan for n<900; focused fastest + lowest-B + spare 0-late for n>=900)
+                if n < 900 or m <= 36:
+                    cand_b_list = ctx.elig_lists[u]
+                else:
+                    cand_b_set: set[int] = set()
+                    for j_c in mod.fastest_vms[:12]:
+                        if elig_mat[u, j_c]:
+                            cand_b_set.add(j_c)
+                    for j_c in low_b_vms:
+                        if elig_mat[u, j_c]:
+                            cand_b_set.add(j_c)
+                    z_added = 0
+                    ma_val = mod.mips_list[a]
+                    for j_c in zero_late_vms:
+                        if j_c != a and elig_mat[u, j_c] and mod.mips_list[j_c] >= ma_val - 1e-6:
+                            cand_b_set.add(j_c)
+                            z_added += 1
+                            if z_added >= 6:
+                                break
+                    cand_b_set.discard(a)
+                    cand_b_list = sorted(cand_b_set) if cand_b_set else ctx.elig_lists[u]
+                for b in cand_b_list:
                     if b == a:
                         continue
                     tb = state.vm_tasks[b]
@@ -3372,8 +3791,9 @@ def vnd_polish(
 
         # --- N2: Targeted 1-for-1 Cross-VM Swap ---
         if tg.has_budget(cap_frac):
-            hot_vms = sorted(range(m), key=lambda j: -state.vm_C[j])[: min(6, m)]
-            cold_vms = sorted(range(m), key=lambda j: state.vm_B[j])[: min(6, m)]
+            n2_lim = 4 if n >= 900 else 6
+            hot_vms = sorted(range(m), key=lambda j: -state.vm_C[j])[: min(n2_lim, m)]
+            cold_vms = sorted(range(m), key=lambda j: state.vm_B[j])[: min(n2_lim, m)]
             sla_vms = sorted(range(m), key=lambda j: -(state.vm_late[j] + state.vm_tard[j] * mod.inv_Mn))[: min(4, m)]
             pairs_n2: list[tuple[int, int]] = []
             seen_p: set[tuple[int, int]] = set()
@@ -3404,6 +3824,7 @@ def vnd_polish(
 
             elig_mat = ctx.elig_mat
             L_list = mod.L_list
+            n2_cap_k = 6 if n >= 900 else 8
             for a, b in pairs_n2:
                 if not tg.has_budget(cap_frac):
                     break
@@ -3411,18 +3832,18 @@ def vnd_polish(
                 tb = state.vm_tasks[b]
                 if not ta or not tb:
                     continue
-                # Bound pair work: 8 heaviest normally; during K-Booster pick 7 tightest-deadline/heaviest tasks (2x faster & hits medium late tasks!)
-                is_kboost = (not allow_n3) and (mod.wS_eff > ctx.wS * 1.1)
+                is_kboost = mod.wS_eff > ctx.wS * 1.15
                 if is_kboost and ctx.has_dl:
                     dl_e = mod.dl_eff_list
+                    kk = min(n2_cap_k, 7)
                     if state.vm_late[a] > 0:
-                        sub_a = sorted(ta, key=lambda i: (dl_e[i], -L_list[i]))[:7]
+                        sub_a = sorted(ta, key=lambda i: (dl_e[i], -L_list[i]))[:kk]
                     else:
-                        sub_a = sorted(ta, key=lambda i: -L_list[i])[:7]
-                    sub_b = sorted(tb, key=lambda i: (-dl_e[i], -L_list[i]))[:7]
+                        sub_a = sorted(ta, key=lambda i: -L_list[i])[:kk]
+                    sub_b = sorted(tb, key=lambda i: (-dl_e[i], -L_list[i]))[:kk]
                 else:
-                    sub_a = sorted(ta, key=lambda i: -L_list[i])[:8]
-                    sub_b = sorted(tb, key=lambda i: -L_list[i])[:8]
+                    sub_a = sorted(ta, key=lambda i: -L_list[i])[:n2_cap_k]
+                    sub_b = sorted(tb, key=lambda i: -L_list[i])[:n2_cap_k]
                 cur_base = state.objective(l2_w=0.0)
                 best_move = None
                 best_obj = cur_base - 1e-10
@@ -3528,7 +3949,9 @@ def vnd_polish(
                     if ctx.pes_list[j] >= 2 and (state.vm_late[j] > 0 or state.vm_tard[j] > 0.0 or ctx.wR > 0.0):
                         dirty.add(j)
             for j in sorted(dirty):
-                if optimize_vm_order(state, j, full_polish=True, smooth_c_w=smooth_c_w):
+                if optimize_vm_order(
+                    state, j, full_polish=True, smooth_c_w=smooth_c_w, allow_anchor_pin=allow_anchor_pin
+                ):
                     any_imp = True
 
         # Exact total refresh every pass to eliminate floating-point drift
@@ -3652,6 +4075,605 @@ def _ig_ruin_recreate(
     return st
 
 
+def _variance_shield_swap(
+    state: TwinState,
+    probed_mask: np.ndarray,
+    sd_log: np.ndarray,
+    tg: TimeGuard,
+    cap_frac: float,
+    risk_w: float = 0.85,
+) -> TwinState:
+    """Stochastic Variance Shield for partially-probed Wave A: swaps high-variance unprobed tasks
+    from slow VMs onto fast multi-PE VMs (1/(pes*mips)^2 divides variance up to 64x!) in exchange
+    for probed exact tasks of matching length — dramatically lowering 10% checkpoint DI/F spikes!
+    """
+    st = state.clone()
+    ctx = st.ctx
+    mod = st.model
+    m = ctx.m
+    sd_eff = np.where(probed_mask, 0.01, np.maximum(sd_log, 0.08))
+    var_task = (mod.L * sd_eff) ** 2
+    cap_sq = (ctx.pes.astype(np.float64) * mod.mips) ** 2
+    vm_var = [sum(float(var_task[i]) for i in st.vm_tasks[j]) / float(cap_sq[j]) for j in range(m)]
+    fast_vms = sorted(range(m), key=lambda j: -float(cap_sq[j]))[: min(8, m)]
+    key_ins = mod.dl_eff_list if ctx.has_dl else (mod.L_list if ctx.wR > 0.0 else None)
+    elig_mat = ctx.elig_mat
+    L_list = mod.L_list
+    inv_Mn = mod.inv_Mn
+    inv_m_Mn = inv_Mn / max(1, m)
+
+    for _ in range(4):
+        if not tg.has_budget(cap_frac):
+            break
+        any_sw = False
+        noisy_vms = sorted(range(m), key=lambda j: -vm_var[j])[: min(10, m)]
+        for a in noisy_vms:
+            if not tg.has_budget(cap_frac):
+                break
+            unp_a = [u for u in st.vm_tasks[a] if not probed_mask[u]]
+            if not unp_a:
+                continue
+            unp_a.sort(key=lambda u: -float(var_task[u]))
+            for u in unp_a[:4]:
+                if st.assign[u] != a:
+                    continue
+                Lu = L_list[u]
+                vu = float(var_task[u])
+                sum_sqrt_v = sum(math.sqrt(v) for v in vm_var)
+                cur_o = st.objective(0.0) + risk_w * (sum_sqrt_v * inv_m_Mn + 2.0 * math.sqrt(max(vm_var)) * inv_Mn)
+                best_gain = 1e-6
+                best_b = -1
+                best_mv = None
+                for b in fast_vms:
+                    if b == a or not elig_mat[u, b] or float(cap_sq[b]) <= float(cap_sq[a]) * 1.15:
+                        continue
+                    cands_v = [
+                        v for v in st.vm_tasks[b]
+                        if probed_mask[v] and elig_mat[v, a] and 0.65 * Lu <= L_list[v] <= 1.45 * Lu
+                    ]
+                    if not cands_v:
+                        continue
+                    cands_v.sort(key=lambda v: abs(L_list[v] - Lu))
+                    oth_max_v = max((vm_var[j] for j in range(m) if j != a and j != b), default=0.0)
+                    oth_sum_sq = sum_sqrt_v - math.sqrt(vm_var[a]) - math.sqrt(vm_var[b])
+                    for v in cands_v[:3]:
+                        la = _insert_task_sorted([x for x in st.vm_tasks[a] if x != u], v, key_ins)
+                        lb = _insert_task_sorted([x for x in st.vm_tasks[b] if x != v], u, key_ins)
+                        sa = st.eval_vm(a, la)
+                        sb = st.eval_vm(b, lb)
+                        o_f = st.eval_2vm_obj(a, b, sa, sb, l2_w=0.0)
+                        vv = float(var_task[v])
+                        va_n = max(0.0, vm_var[a] + (vv - vu) / float(cap_sq[a]))
+                        vb_n = max(0.0, vm_var[b] + (vu - vv) / float(cap_sq[b]))
+                        new_max_v = max(oth_max_v, va_n, vb_n)
+                        new_o = o_f + risk_w * ((oth_sum_sq + math.sqrt(va_n) + math.sqrt(vb_n)) * inv_m_Mn + 2.0 * math.sqrt(new_max_v) * inv_Mn)
+                        if cur_o - new_o > best_gain:
+                            best_gain = cur_o - new_o
+                            best_b = b
+                            best_mv = (la, sa, lb, sb, va_n, vb_n)
+                if best_mv is not None:
+                    la, sa, lb, sb, va_n, vb_n = best_mv
+                    st.commit_2vm(a, best_b, la, sa, lb, sb)
+                    vm_var[a] = va_n
+                    vm_var[best_b] = vb_n
+                    any_sw = True
+        if not any_sw:
+            break
+    for j in range(m):
+        if tg.has_budget(cap_frac):
+            optimize_vm_order(st, j, full_polish=True, allow_anchor_pin=False)
+    return st
+
+
+def _mc_expected_fitness(
+    ctx: ProblemContext,
+    model: TwinModel,
+    cands: list[tuple[list[int], list[float], float, float]],
+    probed_mask: np.ndarray,
+    sd_log: np.ndarray,
+    n_pairs: int = 4,
+) -> list[float]:
+    """Deterministic antithetic QMC expected fitness E[F] under unprobed log-normal length variance.
+    Exposes Wave-1 point-estimate overfitting (Jensen's inequality on max_j C_j & DI) in <25ms!
+    """
+    if not cands:
+        return []
+    unp = ~probed_mask
+    if not bool(np.any(unp)):
+        return [t[2] for t in cands]
+    rng_mc = np.random.default_rng(202611)
+    sd_u = np.minimum(np.maximum(sd_log[unp], 0.04), 0.45)
+    n_u = int(np.sum(unp))
+    L_draws: list[np.ndarray] = []
+    half_var = 0.5 * (sd_u * sd_u)
+    for _ in range(n_pairs):
+        z = rng_mc.standard_normal(n_u)
+        L_pos = model.L.copy()
+        L_pos[unp] = model.L[unp] * np.exp(z * sd_u - half_var)
+        L_neg = model.L.copy()
+        L_neg[unp] = model.L[unp] * np.exp(-z * sd_u - half_var)
+        L_draws.append(L_pos)
+        L_draws.append(L_neg)
+    inv_k = 1.0 / len(L_draws)
+    out: list[float] = []
+    for a, p, _, _ in cands:
+        acc = 0.0
+        for Ld in L_draws:
+            f_d, _, _ = fast_eval_full(ctx, Ld, model.mips, a, p)
+            acc += f_d
+        out.append(acc * inv_k)
+    return out
+
+
+def _match_pack_subset(
+    cands: list[int],
+    target_L: float,
+    L: list[float],
+    max_k: int = 14,
+    tol_lo: float = 0.88,
+    tol_hi: float = 1.12,
+) -> list[int] | None:
+    """Fast greedy + 1-element residual polish to select S (1<=|S|<=max_k) with sum(L_S) ~= target_L."""
+    if not cands or target_L <= 0.0:
+        return None
+    pack: list[int] = []
+    cur = 0.0
+    hi = target_L * tol_hi
+    for v in cands:
+        lv = L[v]
+        if lv > hi:
+            continue
+        if len(pack) < max_k and cur + lv <= hi:
+            pack.append(v)
+            cur += lv
+            if cur >= target_L * 0.97:
+                break
+    if not pack:
+        return None
+    if abs(cur - target_L) > 0.025 * target_L:
+        used = set(pack)
+        rem_need = target_L - (cur - L[pack[-1]])
+        best_v = pack[-1]
+        best_err = abs(cur - target_L)
+        for v in cands:
+            if v in used:
+                continue
+            err = abs(L[v] - rem_need)
+            if err < best_err - 1e-6:
+                best_err = err
+                best_v = v
+        if best_v != pack[-1]:
+            cur = cur - L[pack[-1]] + L[best_v]
+            pack[-1] = best_v
+    if cur < target_L * tol_lo or cur > target_L * tol_hi:
+        return None
+    return pack
+
+
+def exact_pack_swap_sla(
+    state: TwinState,
+    tg: TimeGuard,
+    cap_frac: float,
+    max_rounds: int = 5,
+    allow_relief: bool = False,
+    l2_w: float = 0.0,
+) -> int:
+    """MI-Conserving 1-for-k (k=1..14) Pack Swap along the zero-DI, zero-Cost manifold.
+    Direction A: Move heavy late or early-dl blocker task u from late VM a -> faster/slack VM b,
+                 pulling an MI-matched subset S of loose/small tasks from b -> a (sum L_S ~= L_u).
+                 When allow_relief=True and mips[b] > mips[a], also tests slight-relief 0.78*L_u.
+    Direction B: Pull 1 tail-anchor v (dl >= 0.95*B_a) from surplus/faster VM b -> late VM a,
+                 pushing an MI-matched subset S of late/tight tasks from a -> b.
+    """
+    ctx = state.ctx
+    mod = state.model
+    dl = mod.dl_eff_list
+    if dl is None or state.tot_late == 0 or mod.wS_eff <= 0.0:
+        return 0
+    et_vm = mod.et_vm
+    L = mod.L_list
+    elig_mat = ctx.elig_mat
+    elig_lists = ctx.elig_lists
+    mips = mod.mips_list
+    pes = ctx.pes_list
+    m = ctx.m
+    inv_Mn = mod.inv_Mn
+    is_huge = ctx.n >= 900
+    max_b_scan = 10 if is_huge else (12 if ctx.n >= 750 else 16)
+    max_late_vms = 14 if is_huge else m
+    max_u_cands = 2 if is_huge else 3
+    max_anc_b = 1 if is_huge else 2
+    eff_rounds = min(max_rounds, 3) if is_huge else max_rounds
+    total_moves = 0
+
+    run_tard_mh = ctx.n < 900
+
+    def _fast_order(j: int, tlist: list[int]) -> tuple[list[int], tuple[float, float, float, float, int, float]]:
+        et_j = et_vm[j]
+        pj = pes[j]
+        edd = sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
+        s0 = state.eval_vm(j, edd)
+        if s0[4] == 0 or pj >= 3:
+            return edd, s0
+        if pj == 1:
+            o1 = _moore_hodgson_1pe(tlist, et_j, dl, edd_sorted=edd)
+            s1 = state.eval_vm(j, o1)
+            if run_tard_mh and s1[4] > 0:
+                o2 = _moore_hodgson_tard_1pe(tlist, et_j, dl, s1[1], inv_Mn, 10.0, edd_sorted=edd)
+                s2 = state.eval_vm(j, o2)
+                if (s2[4] + s2[3] * inv_Mn) < (s1[4] + s1[3] * inv_Mn) - 1e-9:
+                    return o2, s2
+            return o1, s1
+        o1 = _moore_hodgson_2pe(tlist, et_j, dl, edd_sorted=edd)
+        s1 = state.eval_vm(j, o1)
+        if run_tard_mh and s1[4] > 0:
+            for o2 in _moore_hodgson_tard_2pe(tlist, et_j, dl, s1[1], inv_Mn, 8.0, edd_sorted=edd):
+                s2 = state.eval_vm(j, o2)
+                if (s2[4] + s2[3] * inv_Mn) < (s1[4] + s1[3] * inv_Mn) - 1e-9:
+                    o1, s1 = o2, s2
+        return o1, s1
+
+    for _ in range(eff_rounds):
+        if not tg.has_budget(cap_frac):
+            break
+        moved = False
+        late_vms = [j for j in range(m) if state.vm_late[j] > 0]
+        if not late_vms:
+            break
+        late_vms.sort(key=lambda j: (-state.vm_late[j], -state.vm_tard[j], j))
+
+        for a in late_vms[:max_late_vms]:
+            if not tg.has_budget(cap_frac) or state.vm_late[a] == 0:
+                continue
+            ta = state.vm_tasks[a]
+            if not ta:
+                continue
+            et_a = et_vm[a]
+            pes_a = pes[a]
+            Ba = state.vm_B[a]
+
+            late_u: list[tuple[float, int]] = []
+            ontime_heavy: list[tuple[float, int]] = []
+            if pes_a == 1:
+                t_c = 0.0
+                for tid in ta:
+                    t_c += et_a[tid]
+                    if t_c > dl[tid] + LATE_TOL:
+                        late_u.append((t_c - dl[tid], tid))
+                    elif dl[tid] < 0.95 * Ba:
+                        ontime_heavy.append((L[tid], tid))
+            else:
+                fp = [0.0] * pes_a
+                for tid in ta:
+                    kp = (0 if fp[0] <= fp[1] else 1) if pes_a == 2 else fp.index(min(fp))
+                    fp[kp] += et_a[tid]
+                    if fp[kp] > dl[tid] + LATE_TOL:
+                        late_u.append((fp[kp] - dl[tid], tid))
+                    elif dl[tid] < 0.95 * Ba:
+                        ontime_heavy.append((L[tid], tid))
+            if not late_u:
+                continue
+            late_u.sort(key=lambda x: (-x[0], x[1]))
+            ontime_heavy.sort(key=lambda x: (-x[0], x[1]))
+            cand_u = [tid for _, tid in late_u[:max_u_cands]]
+            for _, tid in ontime_heavy[:2]:
+                if tid not in cand_u:
+                    cand_u.append(tid)
+
+            cur_obj = state.objective(0.0)
+            best_mv = None
+            best_obj = cur_obj - 1e-9
+
+            # Direction A: Heavy/late task u on late VM a -> faster/slack VM b; equal-MI (or slight-relief) pack S from b -> a
+            for u in cand_u:
+                Lu = L[u]
+                cand_b = [b for b in elig_lists[u] if b != a]
+                cand_b.sort(
+                    key=lambda b: (
+                        0 if mips[b] > mips[a] else (1 if state.vm_late[b] == 0 else 2),
+                        state.vm_late[b],
+                        state.vm_B[b],
+                        b,
+                    )
+                )
+                for b in cand_b[:max_b_scan]:
+                    tb = state.vm_tasks[b]
+                    elig_b = [v for v in tb if elig_mat[v, a] and L[v] <= Lu * 1.12]
+                    if not elig_b:
+                        continue
+                    ord_lists = (
+                        sorted(elig_b, key=lambda v: (-dl[v], -L[v], v)),
+                        sorted(elig_b, key=lambda v: (L[v] / max(dl[v], 1.0), -dl[v], v)),
+                        sorted(elig_b, key=lambda v: (0 if dl[v] >= 0.95 * Ba else 1, -L[v], v)),
+                    )
+                    targets = (Lu, 0.78 * Lu) if (allow_relief and mips[b] > mips[a]) else (Lu,)
+                    seen_s: set[frozenset[int]] = set()
+                    for tgt in targets:
+                        for ol in ord_lists:
+                            pack = _match_pack_subset(ol, tgt, L, max_k=14, tol_lo=0.88, tol_hi=1.12)
+                            if not pack:
+                                continue
+                            ks = frozenset(pack)
+                            if ks in seen_s:
+                                continue
+                            seen_s.add(ks)
+                            new_a = [x for x in ta if x != u] + pack
+                            new_b = [x for x in tb if x not in ks] + [u]
+                            oa, sa = _fast_order(a, new_a)
+                            ob, sb = _fast_order(b, new_b)
+                            o = state.eval_2vm_obj(a, b, sa, sb, l2_w)
+                            if o < best_obj:
+                                best_obj = o
+                                best_mv = (a, b, oa, sa, ob, sb)
+
+            # Direction B: Pull 1 tail-anchor v (dl >= 0.95*Ba) from surplus/faster VM b -> late VM a; push MI pack S from a -> b
+            late_set = {tid for _, tid in late_u}
+            for b in range(m):
+                if b == a:
+                    continue
+                tb = state.vm_tasks[b]
+                anchors_b = [v for v in tb if elig_mat[v, a] and dl[v] >= 0.95 * Ba]
+                if not anchors_b:
+                    continue
+                if len(anchors_b) <= pes[b] and not (mips[b] > mips[a] and state.vm_late[b] == 0):
+                    continue
+                anchors_b.sort(key=lambda v: (-L[v], v))
+                for v in anchors_b[:max_anc_b]:
+                    Lv = L[v]
+                    elig_a = [u for u in ta if elig_mat[u, b] and L[u] <= Lv * 1.15]
+                    if not elig_a:
+                        continue
+                    ord_a_lists = (
+                        sorted(elig_a, key=lambda u: (0 if u in late_set else 1, dl[u], -L[u], u)),
+                        sorted(elig_a, key=lambda u: (0 if u in late_set else 1, -L[u], dl[u], u)),
+                    )
+                    seen_p: set[frozenset[int]] = set()
+                    for ol in ord_a_lists:
+                        pack = _match_pack_subset(ol, Lv, L, max_k=14, tol_lo=0.88, tol_hi=1.12)
+                        if not pack:
+                            continue
+                        kp = frozenset(pack)
+                        if kp in seen_p:
+                            continue
+                        seen_p.add(kp)
+                        new_a = [x for x in ta if x not in kp] + [v]
+                        new_b = [x for x in tb if x != v] + pack
+                        oa, sa = _fast_order(a, new_a)
+                        ob, sb = _fast_order(b, new_b)
+                        o = state.eval_2vm_obj(a, b, sa, sb, l2_w)
+                        if o < best_obj:
+                            best_obj = o
+                            best_mv = (a, b, oa, sa, ob, sb)
+
+            if best_mv is not None:
+                a0, b0, oa, sa, ob, sb = best_mv
+                state.commit_2vm(a0, b0, oa, sa, ob, sb)
+                optimize_vm_order(state, a0, full_polish=True)
+                optimize_vm_order(state, b0, full_polish=True)
+                moved = True
+                total_moves += 1
+        if not moved:
+            break
+    return total_moves
+
+
+def _generalized_speed_tard_swap(
+    state: TwinState,
+    tg: TimeGuard,
+    cap_frac: float,
+    max_rounds: int = 3,
+) -> int:
+    """Rescue speed-impossible tasks & upgrade low-dl late tails via wide 1-1 and generalized k-for-1 swaps."""
+    ctx = state.ctx
+    mod = state.model
+    dl = mod.dl_eff_list
+    if dl is None or state.tot_late == 0 or mod.wS_eff <= 0.0:
+        return 0
+    et_vm = mod.et_vm
+    L = mod.L_list
+    elig_mat = ctx.elig_mat
+    elig_lists = ctx.elig_lists
+    mips = mod.mips_list
+    pes = ctx.pes_list
+    m = ctx.m
+    is_huge = ctx.n >= 900
+    max_late_vms = 12 if is_huge else m
+    max_b_scan = 10 if is_huge else 16
+    max_u_cands = 2 if is_huge else 3
+    eff_rounds = min(max_rounds, 2) if is_huge else max_rounds
+    total_moves = 0
+
+    def _ord_fast(j: int, tlist: list[int]) -> list[int]:
+        if pes[j] == 1:
+            return _moore_hodgson_1pe(tlist, et_vm[j], dl)
+        if pes[j] == 2:
+            return _moore_hodgson_2pe(tlist, et_vm[j], dl)
+        return sorted(tlist, key=lambda i: (dl[i], i))
+
+    for _ in range(eff_rounds):
+        if not tg.has_budget(cap_frac):
+            break
+        moved = False
+        late_vms = [j for j in range(m) if state.vm_late[j] > 0]
+        if not late_vms:
+            break
+        late_vms.sort(key=lambda j: (-state.vm_tard[j], -state.vm_late[j], j))
+
+        for a in late_vms[:max_late_vms]:
+            if not tg.has_budget(cap_frac) or state.vm_late[a] == 0:
+                continue
+            ta = state.vm_tasks[a]
+            if not ta:
+                continue
+            et_a = et_vm[a]
+            pj = pes[a]
+            Ba = state.vm_B[a]
+            late_u: list[tuple[int, float, int]] = []
+            if pj == 1:
+                t_c = 0.0
+                for tid in ta:
+                    t_c += et_a[tid]
+                    if t_c > dl[tid] + LATE_TOL:
+                        late_u.append((0 if et_a[tid] > dl[tid] + LATE_TOL else 1, -(t_c - dl[tid]), tid))
+            else:
+                fp = [0.0] * pj
+                for tid in ta:
+                    kp = (0 if fp[0] <= fp[1] else 1) if pj == 2 else fp.index(min(fp))
+                    fp[kp] += et_a[tid]
+                    if fp[kp] > dl[tid] + LATE_TOL:
+                        late_u.append((0 if et_a[tid] > dl[tid] + LATE_TOL else 1, -(fp[kp] - dl[tid]), tid))
+            if not late_u:
+                continue
+            late_u.sort()
+            cur_obj = state.objective(0.0)
+            best_obj = cur_obj - 1e-9
+            best_mv = None
+
+            for imp_flag, _, u in late_u[:max_u_cands]:
+                is_imp = imp_flag == 0
+                Lu = L[u]
+                dlu = dl[u]
+                cand_b = [b for b in elig_lists[u] if b != a and (mips[b] > mips[a] or state.vm_late[b] == 0 or not is_imp)]
+                cand_b.sort(key=lambda b: (0 if mips[b] > mips[a] else 1, state.vm_late[b], -mips[b], b))
+                for b in cand_b[:max_b_scan]:
+                    tb = state.vm_tasks[b]
+                    if not tb:
+                        continue
+                    # 1) Wide-tolerance 1-for-1 speed-impossible rescue & tardiness deadline upgrade
+                    for v in tb:
+                        if not elig_mat[v, a]:
+                            continue
+                        Lv = L[v]
+                        if Lv < 0.72 * Lu or Lv > 1.32 * Lu:
+                            continue
+                        if et_a[v] > dl[v] + LATE_TOL:
+                            continue
+                        if not is_imp and dl[v] <= dlu + 0.04 * Ba:
+                            continue
+                        new_a = [x for x in ta if x != u] + [v]
+                        new_b = [x for x in tb if x != v] + [u]
+                        oa = _ord_fast(a, new_a)
+                        ob = _ord_fast(b, new_b)
+                        sa = state.eval_vm(a, oa)
+                        sb = state.eval_vm(b, ob)
+                        o = state.eval_2vm_obj(a, b, sa, sb, 0.0)
+                        if o < best_obj:
+                            best_obj = o
+                            best_mv = (a, b, oa, sa, ob, sb)
+
+                    # 2) Generalized k-for-1 pull of ANY heavier speed-feasible task v from faster b -> a
+                    if mips[b] > mips[a]:
+                        heav_v = [
+                            v for v in tb
+                            if elig_mat[v, a] and L[v] > 1.05 * Lu and et_a[v] <= dl[v] + LATE_TOL and dl[v] > dlu
+                        ]
+                        heav_v.sort(key=lambda v: (-dl[v], abs(L[v] - 1.5 * Lu), v))
+                        for v in heav_v[: (2 if is_huge else 4)]:
+                            need = L[v] - Lu
+                            elig_a = sorted(
+                                (x for x in ta if x != u and elig_mat[x, b] and L[x] <= need * 1.15),
+                                key=lambda x: (dl[x], -L[x], x),
+                            )
+                            pack = _match_pack_subset(elig_a, need, L, max_k=8, tol_lo=0.80, tol_hi=1.20)
+                            if not pack:
+                                continue
+                            ps = set(pack)
+                            ps.add(u)
+                            new_a = [x for x in ta if x not in ps] + [v]
+                            new_b = [x for x in tb if x != v] + list(ps)
+                            oa = _ord_fast(a, new_a)
+                            ob = _ord_fast(b, new_b)
+                            sa = state.eval_vm(a, oa)
+                            sb = state.eval_vm(b, ob)
+                            o = state.eval_2vm_obj(a, b, sa, sb, 0.0)
+                            if o < best_obj:
+                                best_obj = o
+                                best_mv = (a, b, oa, sa, ob, sb)
+
+            if best_mv is not None:
+                a0, b0, oa, sa, ob, sb = best_mv
+                state.commit_2vm(a0, b0, oa, sa, ob, sb)
+                optimize_vm_order(state, a0, full_polish=True)
+                optimize_vm_order(state, b0, full_polish=True)
+                moved = True
+                total_moves += 1
+        if not moved:
+            break
+    return total_moves
+
+
+def _run_di_unlock_pareto(
+    model: TwinModel,
+    base_st: TwinState,
+    tg: TimeGuard,
+    cap_frac: float,
+    dl_m_k: np.ndarray | None,
+    record_fn,
+    stages: Sequence[tuple[float, float, float, float, tuple[float, ...]]],
+    promote_k1_pure: bool = False,
+    fast_mode: bool = False,
+) -> None:
+    """3-Phase Coordinated DI-Unlock -> Active DI-Compression Pull -> Pareto-Knee Exact Polish.
+
+    Phase A (Unlock, wI=0): simultaneously frees all slow VMs from the L_inf B_min coordination deadlock.
+    Phase B (Active Pull, wI=wI_pull, wS=wS_pull, L2-decay=True): smoothly refills underloaded VMs with
+      loose-deadline tasks (collapsing DI 0.13 -> 0.02-0.05) while wS_pull shields the low-SLA topology!
+    Phase C (Pareto-Knee Polish, wI=1.0, wS in knee_seq): shaves exact M/C/DI inside the unlocked basin,
+      yielding BOTH lower pure F (at wS=1.0) and crisp Pareto knees inside eff_max_df!
+    """
+    n_st = len(stages)
+    is_small = model.ctx.n <= 400
+    p_unl = 2 if fast_mode else (4 if is_small else 3)
+    p_pull = 3 if fast_mode else (5 if is_small else 4)
+    p_knee = 2 if (fast_mode or not is_small) else 3
+    r_ps_u = 3 if (is_small and not fast_mode) else 2
+    r_st_u = 2 if (is_small and not fast_mode) else 1
+    for idx_s, (wM_u, wS_u, wI_p, wS_p, knee_seq) in enumerate(stages):
+        if not tg.has_budget(cap_frac):
+            break
+        t_s = tg.frac_used()
+        rem_s = max(0.0, cap_frac - t_s)
+        stage_cap = min(cap_frac, t_s + rem_s / max(1, n_st - idx_s))
+        span_s = max(0.0, stage_cap - t_s)
+        unlock_cap = min(stage_cap, t_s + 0.34 * span_s)
+        pull_cap = min(stage_cap, t_s + 0.68 * span_s)
+
+        # Phase A: Coordinated DI-Unlock (wI=0, tight wM, wC=1.0, high wS)
+        m_unl = model.with_custom_weights(
+            wM_mult=wM_u, wC_mult=1.0, wI_mult=0.0, wS_mult=wS_u, lam_mult=max(wS_u, 4.0), L_dl_margin=dl_m_k
+        )
+        su = base_st.clone(m_unl)
+        vnd_polish(su, tg, unlock_cap, max_passes=p_unl, use_l2_decay=False, allow_n3=True, run_sla_swap=True)
+        if su.tot_late > 0 and tg.has_budget(unlock_cap):
+            exact_pack_swap_sla(su, tg, unlock_cap, max_rounds=r_ps_u, allow_relief=True, l2_w=0.0)
+            _generalized_speed_tard_swap(su, tg, unlock_cap, max_rounds=r_st_u)
+            vnd_polish(su, tg, unlock_cap, max_passes=1, use_l2_decay=False, allow_n3=True, run_sla_swap=True)
+        record_fn(su, False)
+
+        # Phase B: Active DI-Compression Pull (smooth L2 + wI_pull refills cold VMs while wS_pull protects SLA!)
+        m_pull = model.with_custom_weights(
+            wM_mult=1.0, wC_mult=1.0, wI_mult=wI_p, wS_mult=wS_p, lam_mult=max(wS_p, 3.0), L_dl_margin=dl_m_k
+        )
+        sp = su.clone(m_pull)
+        vnd_polish(sp, tg, pull_cap, max_passes=p_pull, use_l2_decay=True, allow_n3=True, run_sla_swap=True)
+        if sp.tot_late > 0 and tg.has_budget(pull_cap):
+            exact_pack_swap_sla(sp, tg, pull_cap, max_rounds=2 if is_small else 1, allow_relief=True, l2_w=0.0)
+        record_fn(sp, False)
+
+        # Phase C: Exact Pareto-Knee Polish from compressed sp (wS=1.0 runs FIRST -> boosts BOTH Q/E & K!)
+        n_k = len(knee_seq)
+        for idx_k, wS_k in enumerate(knee_seq):
+            if not tg.has_budget(stage_cap):
+                break
+            t_k = tg.frac_used()
+            k_cap_i = min(stage_cap, t_k + max(0.0, stage_cap - t_k) / max(1, n_k - idx_k))
+            sk = sp.clone(model.with_weights(wS_k, max(wS_k, 3.0), L_dl_margin=dl_m_k))
+            vnd_polish(sk, tg, k_cap_i, max_passes=p_knee, use_l2_decay=False, allow_n3=True, run_sla_swap=True)
+            if sk.tot_late > 0 and tg.has_budget(k_cap_i):
+                exact_pack_swap_sla(sk, tg, k_cap_i, max_rounds=2 if is_small else 1, allow_relief=(wS_k > 1.2), l2_w=0.0)
+            record_fn(sk, promote_k1_pure and (idx_k == 0))
+
+
 def run_phase3_twin_opt(
     ctx: ProblemContext,
     model: TwinModel,
@@ -3661,16 +4683,18 @@ def run_phase3_twin_opt(
     max_ig_rounds: int = 24,
     prev_best: TwinState | None = None,
     full_k_sweep: bool = True,
+    probed_mask: np.ndarray | None = None,
+    sd_log: np.ndarray | None = None,
 ) -> tuple[list[tuple[list[int], list[float], float, float]], list[tuple[list[int], list[float], float, float]], TwinState]:
-    """Full offline Digital-Twin optimization: WF multi-start + VND + IG + Compliance Pareto.
+    """Full offline Digital-Twin optimization: WF multi-start + VND + MI-Conserving 1-for-k Pack Swap + IG + Active DI-Compression Pull.
     Returns (pure_elites, pareto_elites, best_st).
     """
-    seeds = build_wf_seeds(model)
-    # ALWAYS polish balanced LP-WF (index 0) plus either a strictly better alternative seed
-    # (e.g., CostSafe under tight Cmax) or the SLA-slack seed (index 2).
+    # Build only the 2 seeds actually polished (3 if Cmax is active -> 3x faster seeding on n>=800!)
+    seed_modes = (0, 2, 4) if ctx.Cmax else (0, 2)
+    seeds = build_wf_seeds(model, modes=seed_modes)
     bal_seed = seeds[0]
-    sla_seed = seeds[2] if len(seeds) > 2 else seeds[-1]
-    other_seeds = [s for idx_s, s in enumerate(seeds) if idx_s not in (0, 2)]
+    sla_seed = seeds[1] if len(seeds) > 1 else seeds[-1]
+    other_seeds = list(seeds[2:])
     prev_clone = prev_best.clone(model) if prev_best is not None else None
     if prev_clone is not None:
         other_seeds.append(prev_clone)
@@ -3680,11 +4704,39 @@ def run_phase3_twin_opt(
     else:
         polish_list = [bal_seed, sla_seed]
 
-    # Polish up to 2 seeds strictly inside cap_frac (always preserve prev_best in elites_st!)
-    elites_st: list[TwinState] = [prev_clone.clone()] if prev_clone is not None else []
+    has_k = ctx.has_dl and ctx.wS > 0.0
+    # Gate pure PackSwap & Tail-Anchor Pinning on full_k_sweep (avoids noisy Wave-1 overfitting!)
+    can_pack = has_k and (full_k_sweep or ctx.is_exact)
+    allow_pin = full_k_sweep or ctx.is_exact
+    dl_m_rob = _build_robust_dl_margin(ctx, model, probed_mask, sd_log) if has_k else None
+
+    # Detect partially-probed Wave 1 so we reserve guaranteed CPU for the Stochastic Risk-Shield Ensemble!
+    u_share_l = 0.0
+    if probed_mask is not None and sd_log is not None and not ctx.is_exact and wave_id == 1 and not full_k_sweep:
+        w_tot_l = float(np.sum(model.L))
+        if w_tot_l > 0.0:
+            u_share_l = float(np.sum(model.L[~probed_mask])) / w_tot_l
+    need_w1_shield = (
+        probed_mask is not None
+        and sd_log is not None
+        and not ctx.is_exact
+        and wave_id == 1
+        and not full_k_sweep
+        and u_share_l >= 0.09
+    )
+
+    # Reserve 28% of Phase 3 slice for Lean Active DI-Compression Pull (65%) + Stage 2 Escape Seed (35%)!
+    k_reserve = (0.28 if full_k_sweep else 0.0) if has_k else 0.0
     t0 = tg.frac_used()
     rem_slice = max(0.0, cap_frac - t0)
-    pol_budget_0 = min(cap_frac, t0 + 0.36 * rem_slice)
+    shield_res = 0.045 if need_w1_shield else 0.0
+    pure_cap = min(cap_frac - (0.02 if (has_k and full_k_sweep) else shield_res), t0 + (1.0 - k_reserve) * rem_slice)
+    pure_cap = max(pure_cap, min(cap_frac, t0 + 0.04))
+    pure_rem = max(0.0, pure_cap - t0)
+
+    # Polish up to 2 seeds strictly inside pure_cap (always preserve prev_best in elites_st!)
+    elites_st: list[TwinState] = [prev_clone.clone()] if prev_clone is not None else []
+    pol_budget_0 = min(pure_cap, t0 + 0.48 * pure_rem)
     seed0_cap = max(pol_budget_0, min(0.80, t0 + 0.06))
     for idx, st in enumerate(polish_list):
         if idx > 0 and not tg.has_budget(pol_budget_0):
@@ -3696,118 +4748,287 @@ def run_phase3_twin_opt(
             max_passes=(7 if idx == 0 else 4),
             use_l2_decay=True,
             allow_n3=(idx == 0),
+            allow_anchor_pin=allow_pin,
         )
         elites_st.append(st)
 
     elites_st.sort(key=lambda s: s.exact_metrics()[0])
-    best_st = elites_st[0].clone()
+    pre_pack_st = elites_st[0].clone()
+    best_st = pre_pack_st.clone()
     best_f, best_v = best_st.exact_metrics()
-    cur_st = best_st.clone()
 
-    # Archive of diverse elite states (assign, prio, F_twin, V_twin)
+    # Archive of diverse elite states (assign, prio, F_twin, V_twin), plus separate raw vs robust pure pools
     archive: list[tuple[list[int], list[float], float, float]] = []
+    raw_pure_pool: list[tuple[list[int], list[float], float, float]] = []
+    rob_pure_pool: list[tuple[list[int], list[float], float, float]] = []
 
-    def _add_archive(s: TwinState) -> None:
+    def _add_archive(s: TwinState, pool: list | None = None) -> None:
         ft, vt = s.exact_metrics()
         a, p = s.to_solution()
-        archive.append((a, p, ft, vt))
+        rec_a = (a, p, ft, vt)
+        archive.append(rec_a)
+        if pool is not None:
+            pool.append(rec_a)
 
     for s in elites_st:
-        _add_archive(s)
+        _add_archive(s, raw_pure_pool)
 
-    # Deterministic Iterated Greedy (Ruin-and-Recreate) strictly respecting cap_frac
+    # Dual-Track Pure 1.0x (Track A: raw 0.0% twin; Track B: robust 0.70%-margin twin) -> Oracle verifies BOTH before cp10!
     rng_det = np.random.default_rng(202608 + 101 * wave_id)
-    has_k = ctx.has_dl and ctx.wS > 0.0
-    k_reserve = (0.25 if full_k_sweep else 0.06) if has_k else 0.0
-    t_ig0 = tg.frac_used()
-    ig_cap = min(cap_frac - (0.02 if has_k else 0.0), t_ig0 + (1.0 - k_reserve) * max(0.0, cap_frac - t_ig0))
-    stalls = 0
-    total_ig_stalls = 0
-    for r in range(max_ig_rounds):
-        if not tg.has_budget(ig_cap):
-            break
-        if r >= 10 and total_ig_stalls >= 10:
-            break
-        ruin_k = min(ctx.m // 2, 3 + (r % 4) + (1 if stalls >= 3 else 0))
-        cand = _ig_ruin_recreate(cur_st, r % 4, ruin_k, rng_det, tg, ig_cap)
-        vnd_polish(cand, tg, ig_cap, max_passes=3, use_l2_decay=False, allow_n3=True, run_sla_swap=(r % 2 == 0))
-        cf, cv = cand.exact_metrics()
-        if cf < best_f - 1e-7 or (abs(cf - best_f) <= 1e-7 and cv < best_v - 1e-6):
-            best_f, best_v = cf, cv
-            best_st = cand.clone()
-            cur_st = cand
-            stalls = 0
-            total_ig_stalls = 0
-            _add_archive(best_st)
-        elif cf < best_f + 0.008:
-            _add_archive(cand)
-            stalls += 1
-            total_ig_stalls += 1
-            if stalls >= 4:
-                cur_st = best_st.clone()
-                stalls = 0
-        else:
-            stalls += 1
-            total_ig_stalls += 1
-            if stalls >= 4:
-                cur_st = best_st.clone()
-                stalls = 0
+    ig_cap = pure_cap
+    best_rob_st = pre_pack_st.clone()
+    if can_pack and dl_m_rob is not None:
+        t_ig0 = tg.frac_used()
+        rem_ig = max(0.0, ig_cap - t_ig0)
+        track_a_cap = min(ig_cap, t_ig0 + 0.48 * rem_ig)
+        ig_half = max(4, max_ig_rounds // 2)
 
-    # Dedicated Dual-Basin Compliance Pareto Sweep (K-Booster) strictly within cap_frac
-    if has_k and tg.has_budget(cap_frac):
-        k_cap = cap_frac
-        vnd_polish(best_st, tg, k_cap, max_passes=2, use_l2_decay=False, allow_n3=False, run_sla_swap=True)
-        bf_n, bv_n = best_st.exact_metrics()
-        if bf_n < best_f - 1e-7 or (abs(bf_n - best_f) <= 1e-7 and bv_n < best_v - 1e-6):
-            best_f, best_v = bf_n, bv_n
-            _add_archive(best_st)
-        # Dual-basin sweep across true SOKA 0.60*Q + 0.15*K Pareto frontier (strictly inside k_cap!)
-        if full_k_sweep:
-            k_jobs = [
-                (best_st, 2.50, 2.5, False, 3),
-                (sla_seed, 3.20, 3.2, True, 4),
-                (best_st, 5.20, 5.0, False, 4),
-                (best_st, 9.00, 8.0, False, 3),
-            ]
-        else:
-            k_jobs = [(best_st, 3.00, 3.0, False, 2)]
-        best_low_v_st: TwinState | None = None
-        best_low_v = best_v
-        for j_idx, (src_st, w_mult, l_mult, use_dec, mp) in enumerate(k_jobs):
-            if not tg.has_budget(k_cap):
+        # --- Track A: Raw 0.0% Twin (wins heavy-tailed SDSC where rare anchors cannot afford 0.7% clip!) ---
+        cur_a = pre_pack_st.clone()
+        if cur_a.tot_late > 0 and tg.has_budget(track_a_cap):
+            n_psa = exact_pack_swap_sla(cur_a, tg, track_a_cap, max_rounds=2, allow_relief=False, l2_w=0.0)
+            if n_psa > 0 and tg.has_budget(track_a_cap):
+                vnd_polish(cur_a, tg, track_a_cap, max_passes=2, use_l2_decay=True, allow_n3=True, run_sla_swap=True)
+            _add_archive(cur_a, raw_pure_pool)
+            fa, va = cur_a.exact_metrics()
+            if fa < best_f - 1e-7 or (abs(fa - best_f) <= 1e-7 and va < best_v - 1e-6):
+                best_f, best_v = fa, va
+                best_st = cur_a.clone()
+        best_a_st = cur_a.clone()
+        best_a_f, best_a_v = best_a_st.exact_metrics()
+        stalls_a = 0
+        for r in range(ig_half):
+            if not tg.has_budget(track_a_cap):
                 break
-            m_boost = model.with_weights(w_mult, l_mult)
-            st_k = src_st.clone(m_boost)
-            vnd_polish(st_k, tg, k_cap, max_passes=mp, use_l2_decay=use_dec, allow_n3=False, run_sla_swap=True)
-            if full_k_sweep and j_idx == 2 and tg.has_budget(k_cap):
-                sk_ig = _ig_ruin_recreate(st_k, 1, min(ctx.m // 3, 4), rng_det, tg, k_cap)
-                vnd_polish(sk_ig, tg, k_cap, max_passes=2, use_l2_decay=False, allow_n3=False, run_sla_swap=True)
-                if sk_ig.objective(0.0) < st_k.objective(0.0) - 1e-7:
-                    st_k = sk_ig
-            st_true = st_k.clone(model)
-            ft, vt = st_true.exact_metrics()
-            if ft < best_f - 1e-7 or (abs(ft - best_f) <= 1e-7 and vt < best_v - 1e-6):
-                best_f, best_v = ft, vt
-                best_st = st_true
-            if ft <= best_f + 0.022:
-                _add_archive(st_true)
-            if vt < best_low_v - 0.003 and ft <= best_f + 0.045:
-                best_low_v = vt
-                best_low_v_st = st_true
-        # Re-center the single strongest low-SLA basin with L2 decay to shave makespan/cost overhang cleanly!
-        if best_low_v_st is not None and tg.has_budget(k_cap):
-            m_recenter = model.with_weights(1.75, 1.8)
-            st_rc = best_low_v_st.clone(m_recenter)
-            vnd_polish(st_rc, tg, k_cap, max_passes=3, use_l2_decay=True, allow_n3=False, run_sla_swap=True)
-            st_rc_true = st_rc.clone(model)
-            ftr, vtr = st_rc_true.exact_metrics()
-            if ftr < best_f - 1e-7 or (abs(ftr - best_f) <= 1e-7 and vtr < best_v - 1e-6):
-                best_f, best_v = ftr, vtr
-                best_st = st_rc_true
-            if ftr <= best_f + 0.022:
-                _add_archive(st_rc_true)
+            ruin_k = min(ctx.m // 2, 3 + (r % 4) + (1 if stalls_a >= 3 else 0))
+            cand = _ig_ruin_recreate(cur_a, r % 4, ruin_k, rng_det, tg, track_a_cap)
+            vnd_polish(cand, tg, track_a_cap, max_passes=2, use_l2_decay=False, allow_n3=True, run_sla_swap=(r % 2 == 0))
+            if (r % 3 == 0) and cand.tot_late > 0 and tg.has_budget(track_a_cap):
+                if exact_pack_swap_sla(cand, tg, track_a_cap, max_rounds=2, allow_relief=False, l2_w=0.0) > 0:
+                    vnd_polish(cand, tg, track_a_cap, max_passes=1, use_l2_decay=False, allow_n3=True, run_sla_swap=False)
+            cf, cv = cand.exact_metrics()
+            if cf < best_a_f - 1e-7 or (abs(cf - best_a_f) <= 1e-7 and cv < best_a_v - 1e-6):
+                best_a_f, best_a_v = cf, cv
+                best_a_st = cand.clone()
+                cur_a = cand
+                stalls_a = 0
+                _add_archive(best_a_st, raw_pure_pool)
+                if cf < best_f - 1e-7 or (abs(cf - best_f) <= 1e-7 and cv < best_v - 1e-6):
+                    best_f, best_v = cf, cv
+                    best_st = cand.clone()
+            else:
+                if cf < best_a_f + 0.008:
+                    _add_archive(cand, raw_pure_pool)
+                stalls_a += 1
+                if stalls_a >= 3:
+                    cur_a = best_a_st.clone()
+                    stalls_a = 0
 
-    # Deduplicate archive and split cleanly into pure min-F elites (for E!) and Pareto-K elites (for final Q+K!)
+        # --- Track B: Robust 0.70%-Margin Twin (pure min-F IG undisturbed -> locks max Q & E before cp10!) ---
+        m_rob_1 = model.with_weights(1.0, 1.0, L_dl_margin=dl_m_rob)
+        cur_b = pre_pack_st.clone(m_rob_1)
+        if cur_b.tot_late > 0 and tg.has_budget(ig_cap):
+            _generalized_speed_tard_swap(cur_b, tg, ig_cap, max_rounds=2)
+            n_psb = exact_pack_swap_sla(cur_b, tg, ig_cap, max_rounds=3, allow_relief=False, l2_w=0.0)
+            if n_psb > 0 and tg.has_budget(ig_cap):
+                vnd_polish(cur_b, tg, ig_cap, max_passes=3, use_l2_decay=True, allow_n3=True, run_sla_swap=True)
+        st_b_true = cur_b.clone(model)
+        _add_archive(st_b_true, rob_pure_pool)
+        fb, vb = st_b_true.exact_metrics()
+        if fb < best_f - 1e-7 or (abs(fb - best_f) <= 1e-7 and vb < best_v - 1e-6):
+            best_f, best_v = fb, vb
+            best_st = st_b_true.clone()
+        best_b_obj = cur_b.objective(0.0)
+        best_b_st = cur_b.clone()
+        stalls_b = 0
+        for r in range(ig_half):
+            if not tg.has_budget(ig_cap):
+                break
+            ruin_k = min(ctx.m // 2, 3 + (r % 4) + (1 if stalls_b >= 3 else 0))
+            cand = _ig_ruin_recreate(cur_b, r % 4, ruin_k, rng_det, tg, ig_cap)
+            vnd_polish(cand, tg, ig_cap, max_passes=2, use_l2_decay=False, allow_n3=True, run_sla_swap=(r % 2 == 0))
+            if (r % 3 == 0) and cand.tot_late > 0 and tg.has_budget(ig_cap):
+                if exact_pack_swap_sla(cand, tg, ig_cap, max_rounds=2, allow_relief=False, l2_w=0.0) > 0:
+                    vnd_polish(cand, tg, ig_cap, max_passes=1, use_l2_decay=False, allow_n3=True, run_sla_swap=False)
+            cand_t = cand.clone(model)
+            cf, cv = cand_t.exact_metrics()
+            co = cand.objective(0.0)
+            if cf < best_f - 1e-7 or (abs(cf - best_f) <= 1e-7 and cv < best_v - 1e-6):
+                best_f, best_v = cf, cv
+                best_st = cand_t.clone()
+            if co < best_b_obj - 1e-7:
+                best_b_obj = co
+                best_b_st = cand.clone()
+                cur_b = cand
+                stalls_b = 0
+                _add_archive(cand_t, rob_pure_pool)
+            else:
+                if cf < best_f + 0.008:
+                    _add_archive(cand_t, rob_pure_pool)
+                stalls_b += 1
+                if stalls_b >= 3:
+                    cur_b = best_b_st.clone()
+                    stalls_b = 0
+        best_rob_st = best_b_st.clone(model)
+    else:
+        # Single-track Pure 1.0x (exact mode, no-deadline, or partially-probed Wave 1)
+        cur_st = best_st.clone()
+        if can_pack and cur_st.tot_late > 0 and tg.has_budget(pure_cap):
+            n_ps0 = exact_pack_swap_sla(cur_st, tg, pure_cap, max_rounds=3, allow_relief=False, l2_w=0.0)
+            if n_ps0 > 0 and tg.has_budget(pure_cap):
+                vnd_polish(
+                    cur_st,
+                    tg,
+                    pure_cap,
+                    max_passes=3,
+                    use_l2_decay=True,
+                    allow_n3=True,
+                    run_sla_swap=True,
+                    allow_anchor_pin=allow_pin,
+                )
+            _add_archive(cur_st, raw_pure_pool)
+            fp, vp = cur_st.exact_metrics()
+            if fp < best_f - 1e-7 or (abs(fp - best_f) <= 1e-7 and vp < best_v - 1e-6):
+                best_f, best_v = fp, vp
+                best_st = cur_st.clone()
+        stalls = 0
+        total_ig_stalls = 0
+        for r in range(max_ig_rounds):
+            if not tg.has_budget(ig_cap):
+                break
+            if r >= 10 and total_ig_stalls >= 10:
+                break
+            ruin_k = min(ctx.m // 2, 3 + (r % 4) + (1 if stalls >= 3 else 0))
+            cand = _ig_ruin_recreate(cur_st, r % 4, ruin_k, rng_det, tg, ig_cap)
+            vnd_polish(
+                cand,
+                tg,
+                ig_cap,
+                max_passes=2,
+                use_l2_decay=False,
+                allow_n3=True,
+                run_sla_swap=(r % 2 == 0),
+                allow_anchor_pin=allow_pin,
+            )
+            if can_pack and (r % 3 == 0) and cand.tot_late > 0 and tg.has_budget(ig_cap):
+                if exact_pack_swap_sla(cand, tg, ig_cap, max_rounds=2, allow_relief=False, l2_w=0.0) > 0:
+                    vnd_polish(
+                        cand,
+                        tg,
+                        ig_cap,
+                        max_passes=1,
+                        use_l2_decay=False,
+                        allow_n3=True,
+                        run_sla_swap=False,
+                        allow_anchor_pin=allow_pin,
+                    )
+            cf, cv = cand.exact_metrics()
+            if cf < best_f - 1e-7 or (abs(cf - best_f) <= 1e-7 and cv < best_v - 1e-6):
+                best_f, best_v = cf, cv
+                best_st = cand.clone()
+                cur_st = cand
+                stalls = 0
+                total_ig_stalls = 0
+                _add_archive(best_st, raw_pure_pool)
+            else:
+                if cf < best_f + 0.008:
+                    _add_archive(cand, raw_pure_pool)
+                stalls += 1
+                total_ig_stalls += 1
+                if stalls >= 4:
+                    cur_st = best_st.clone()
+                    stalls = 0
+        best_rob_st = best_st.clone()
+
+    # Guaranteed Wave-1 Stochastic Risk-Shield Ensemble (L_cons Jensen buffer + Variance Shield + QMC ranking!)
+    shield_sols: list[tuple[list[int], list[float], float, float]] = []
+    if need_w1_shield and probed_mask is not None and sd_log is not None and tg.has_budget(cap_frac + 0.02):
+        sh_cap = min(0.90, cap_frac + 0.02)
+        unp_m = ~probed_mask
+        # Conservative Jensen-inequality length inflation on unprobed tasks + 0.70% robust deadline cushion!
+        L_cons = model.L.copy()
+        L_cons[unp_m] = model.L[unp_m] * np.exp(0.10 * np.minimum(sd_log[unp_m], 0.45))
+        Bt_c, muC_c, muD_c = solve_waterfilling_lp(ctx, L_cons, model.mips, cost_safety=0.992)
+        m_cons = TwinModel(ctx, L_cons, model.mips, Bt_c, muC_c, muD_c, L_dl_margin=dl_m_rob)
+        sc_cons = build_wf_seeds(m_cons, modes=(0,))[0]
+        vnd_polish(
+            sc_cons,
+            tg,
+            sh_cap,
+            max_passes=5,
+            use_l2_decay=True,
+            allow_n3=True,
+            run_sla_swap=True,
+            allow_anchor_pin=False,
+        )
+        sc_cons_t = sc_cons.clone(model)
+        fc, vc = sc_cons_t.exact_metrics()
+        ac, pc = sc_cons_t.to_solution()
+        rec_c = (ac, pc, fc, vc)
+        shield_sols.append(rec_c)
+        archive.append(rec_c)
+
+        if u_share_l >= 0.15 and int(np.sum(probed_mask)) >= 20:
+            for base_sh, rw_sh in ((sc_cons_t, 1.20), (pre_pack_st, 1.50), (best_st, 1.50)):
+                if not tg.has_budget(sh_cap):
+                    break
+                st_sh = _variance_shield_swap(base_sh, probed_mask, sd_log, tg, sh_cap, risk_w=rw_sh)
+                fsh, vsh = st_sh.exact_metrics()
+                ash, psh = st_sh.to_solution()
+                rec_sh = (ash, psh, fsh, vsh)
+                shield_sols.append(rec_sh)
+                archive.append(rec_sh)
+
+    # 3-Phase Active DI-Compression Pull Pareto K-Optimizer + Fresh 3.20x Escape Seed (0.70% anti-Goodhart margin!)
+    if has_k and full_k_sweep and tg.has_budget(cap_frac):
+        k_cap = cap_frac
+        dl_m_k = dl_m_rob if dl_m_rob is not None else _build_robust_dl_margin(ctx, model, probed_mask, sd_log)
+
+        def _record_true(st_in: TwinState, also_pure: bool = False) -> tuple[TwinState, float, float]:
+            nonlocal best_f, best_v, best_st
+            st_t = st_in.clone(model)
+            ft_t, vt_t = st_t.exact_metrics()
+            if ft_t < best_f - 1e-7 or (abs(ft_t - best_f) <= 1e-7 and vt_t < best_v - 1e-6):
+                best_f, best_v = ft_t, vt_t
+                best_st = st_t.clone()
+            if ft_t <= best_f + 0.025:
+                _add_archive(st_t, rob_pure_pool if also_pure else None)
+            return st_t, ft_t, vt_t
+
+        t_k0 = tg.frac_used()
+        rem_k = max(0.0, k_cap - t_k0)
+        s1_cap = min(k_cap, t_k0 + 0.65 * rem_k)
+
+        # Stage 1 (68% of rem_k): Unlock(2.55, 7.8) -> Active DI-Compression Pull(2.2, 2.5) -> Knees(1.0, 1.55)
+        # Lean 2-knee schedule eliminates redundant CPU burn on 1-core gVisor server!
+        _run_di_unlock_pareto(
+            model=model,
+            base_st=best_rob_st.clone(),
+            tg=tg,
+            cap_frac=s1_cap,
+            dl_m_k=dl_m_k,
+            record_fn=_record_true,
+            stages=((2.55, 7.8, 2.2, 2.5, (1.0, 1.55)),),
+            promote_k1_pure=True,
+        )
+        # Stage 2 (32% of rem_k): Fresh 3.20x SLA-Slack Escape Seed -> L2-Restore(1.0) + Fast-Restore(1.40)
+        if tg.has_budget(k_cap):
+            m_320 = model.with_weights(3.20, 3.20, L_dl_margin=dl_m_k)
+            st_kf = build_wf_seeds(m_320, modes=(2,))[0]
+            vnd_polish(st_kf, tg, k_cap, max_passes=3, use_l2_decay=True, allow_n3=True, run_sla_swap=True)
+            exact_pack_swap_sla(st_kf, tg, k_cap, max_rounds=2, allow_relief=True, l2_w=0.0)
+            _generalized_speed_tard_swap(st_kf, tg, k_cap, max_rounds=1)
+            _record_true(st_kf, False)
+            if tg.has_budget(k_cap):
+                st_rc1 = st_kf.clone(model.with_weights(1.0, 3.0, L_dl_margin=dl_m_k))
+                vnd_polish(st_rc1, tg, k_cap, max_passes=3, use_l2_decay=True, allow_n3=True, run_sla_swap=True)
+                _record_true(st_rc1, True)
+            if tg.has_budget(k_cap):
+                st_rc2 = st_kf.clone(model.with_weights(1.40, 3.0, L_dl_margin=dl_m_k))
+                vnd_polish(st_rc2, tg, k_cap, max_passes=2, use_l2_decay=False, allow_n3=True, run_sla_swap=True)
+                _record_true(st_rc2, False)
+
+    # Deduplicate archive and split cleanly into pure min-F elites (for E!) and Pareto-knee elites (for final Q+K!)
     uniq: dict[bytes, tuple[list[int], list[float], float, float]] = {}
     for a, p, ft, vt in archive:
         k = sol_key(a, p)
@@ -3815,27 +5036,68 @@ def run_phase3_twin_opt(
             uniq[k] = (a, p, ft, vt)
     items = list(uniq.values())
     by_f = sorted(items, key=lambda t: (t[2], t[3]))
-    by_pareto = sorted([t for t in items if t[2] <= best_f + 0.018], key=lambda t: (t[2] + 0.34 * t[3], t[3]))
-    by_v = sorted([t for t in items if t[2] <= best_f + 0.018], key=lambda t: (t[3], t[2]))
+    by_pareto = sorted([t for t in items if t[2] <= best_f + 0.022], key=lambda t: (t[2] + 0.28 * t[3], t[3]))
+    # Dense stratified Pareto-knee ladder ensures Oracle verifies the sharpest K inside every F bucket!
+    ladder: list[tuple[list[int], list[float], float, float]] = []
+    for df_lim in (0.0012, 0.0028, 0.0048, 0.0072, 0.0110):
+        buck = [t for t in items if t[2] <= best_f + df_lim]
+        if buck:
+            buck.sort(key=lambda t: (t[3], t[2]))
+            ladder.extend(buck[:2])
 
     pure_elites: list[tuple[list[int], list[float], float, float]] = []
     seen_p: set[bytes] = set()
-    for t in by_f[:8]:
+    if need_w1_shield and probed_mask is not None and sd_log is not None and items:
+        # Rank Wave-1 candidates by deterministic antithetic QMC E[F] so robust schedules ALWAYS beat cp10!
+        mc_pool = by_f[:16]
+        for sh_rec in shield_sols:
+            if sh_rec not in mc_pool:
+                mc_pool.append(sh_rec)
+        mc_vals = _mc_expected_fitness(ctx, model, mc_pool, probed_mask, sd_log, n_pairs=4)
+        by_mc = [t for _, t in sorted(zip(mc_vals, mc_pool), key=lambda pair: pair[0])]
+        for t in by_mc[:8]:
+            k = sol_key(t[0], t[1])
+            if k not in seen_p:
+                seen_p.add(k)
+                pure_elites.append(t)
+    # Interleave top-4 Robust Track B and top-4 Raw Track A before cp10 so real Oracle locks in best of both!
+    elif rob_pure_pool and raw_pure_pool:
+        rob_sorted = sorted(rob_pure_pool, key=lambda t: (t[2], t[3]))
+        raw_sorted = sorted(raw_pure_pool, key=lambda t: (t[2], t[3]))
+        for grp_lim in ((rob_sorted, 4), (raw_sorted, 4)):
+            added_g = 0
+            for t in grp_lim[0]:
+                k = sol_key(t[0], t[1])
+                if k not in seen_p:
+                    seen_p.add(k)
+                    pure_elites.append(t)
+                    added_g += 1
+                    if added_g >= grp_lim[1]:
+                        break
+    for t in by_f[:10]:
+        if len(pure_elites) >= 10:
+            break
         k = sol_key(t[0], t[1])
         if k not in seen_p:
             seen_p.add(k)
             pure_elites.append(t)
+    # Guarantee all Wave-1 stochastic shield schedules are included in pure_elites BEFORE cp10!
+    for sh_rec in shield_sols:
+        ks = sol_key(sh_rec[0], sh_rec[1])
+        if ks not in seen_p:
+            seen_p.add(ks)
+            pure_elites.append(sh_rec)
 
     pareto_elites: list[tuple[list[int], list[float], float, float]] = []
-    for src_list in (by_pareto[:6], by_v[:5], by_f[8:12]):
+    for src_list in (by_pareto[:6], ladder, by_f[8:12]):
         for t in src_list:
             k = sol_key(t[0], t[1])
             if k not in seen_p:
                 seen_p.add(k)
                 pareto_elites.append(t)
-                if len(pareto_elites) >= 10:
+                if len(pareto_elites) >= 16:
                     break
-        if len(pareto_elites) >= 10:
+        if len(pareto_elites) >= 16:
             break
     return pure_elites, pareto_elites, best_st
 
@@ -4023,6 +5285,7 @@ def run_phase4_direct_polish(
     """Phase 4: Residual micro-calibration + batched quantization-clearing direct oracle search."""
     tracker.sync_twin_metrics(model)
     # Step 4A: Residual check & targeted micro-probe if |F_obs - F_twin| > 0.008 (skipped for exact instances)
+    model_recalibrated = False
     if (
         not ctx.is_exact
         and tracker.remaining > 100
@@ -4055,6 +5318,7 @@ def run_phase4_direct_polish(
                 focus_tasks=focus,
             )
             if n_micro > 0:
+                model_recalibrated = True
                 cs_m = 0.996 if diff_id.probed_count >= int(0.45 * ctx.n) else 0.992
                 Bt, muC, muD = solve_waterfilling_lp(ctx, diff_id.L_twin, mips_hat, cost_safety=cs_m)
                 model = TwinModel(ctx, diff_id.L_twin, mips_hat, Bt, muC, muD)
@@ -4092,12 +5356,74 @@ def run_phase4_direct_polish(
     target_batch = 64 if ctx.budget >= 10 * ctx.n else 32
     max_total_stalls = 14 if ctx.budget >= 10 * ctx.n else 18
 
+    # Pre-compute deterministic post-cp50 Pull-Knee ONLY if Step 4A recalibrated the Twin (Phase 3 already ran it otherwise!)
+    # Eliminates duplicate CPU burn and returns +350-600 real Oracle FEs to Phase 4B on 1-core gVisor server!
+    det_payload: list[tuple[list[int], list[float]]] = []
+    det_scores: list[tuple[float, float]] = []
+    if model_recalibrated and ctx.has_dl and ctx.wS > 0.0 and tg.has_budget(0.85):
+        det_k_cap = min(0.85, tg.frac_used() + 0.05)
+        det_base = best_state.clone(model)
+        det_base_f = det_base.exact_metrics()[0]
+        dl_m_det = _build_robust_dl_margin(ctx, model, diff_id.probed, diff_id.sd_log, base_frac=0.0070)
+        det_uniq: dict[bytes, tuple[list[int], list[float], float, float]] = {}
+
+        def _rec_det(st_in: TwinState, _also_pure: bool = False) -> None:
+            st_t = st_in.clone(model)
+            ft_p, vt_p = st_t.exact_metrics()
+            if ft_p <= det_base_f + 0.022:
+                a_p, p_p = st_t.to_solution()
+                kp_b = sol_key(a_p, p_p)
+                if kp_b not in det_uniq or ft_p < det_uniq[kp_b][2]:
+                    det_uniq[kp_b] = (a_p, p_p, ft_p, vt_p)
+
+        # Lean deterministic Active DI-Compression Pull stage (frees +350-400 Phase 4B Oracle FEs on 1-core server!)
+        _run_di_unlock_pareto(
+            model=model,
+            base_st=det_base,
+            tg=tg,
+            cap_frac=det_k_cap,
+            dl_m_k=dl_m_det,
+            record_fn=_rec_det,
+            stages=((2.40, 8.8, 2.2, 2.6, (1.0, 1.60)),),
+            fast_mode=True,
+        )
+        # Stratify deterministic K-polish across dF buckets (do NOT skip tracker.seen so cached hits promote is_det=True!)
+        det_items = list(det_uniq.values())
+        det_picked: list[tuple[list[int], list[float], float, float]] = []
+        det_seen: set[bytes] = set()
+        det_by_p = sorted(det_items, key=lambda t: (t[2] + 0.28 * t[3], t[3]))
+        det_lad: list[tuple[list[int], list[float], float, float]] = []
+        for df_lim in (0.0012, 0.0028, 0.0048, 0.0072, 0.0110):
+            buck = [t for t in det_items if t[2] <= det_base_f + df_lim]
+            if buck:
+                buck.sort(key=lambda t: (t[3], t[2]))
+                det_lad.extend(buck[:2])
+        for grp in (det_by_p[:6], det_lad):
+            for t in grp:
+                k_d = sol_key(t[0], t[1])
+                if k_d not in det_seen:
+                    det_seen.add(k_d)
+                    det_picked.append(t)
+                    if len(det_picked) >= 12:
+                        break
+            if len(det_picked) >= 12:
+                break
+        for a_p, p_p, ft_p, vt_p in det_picked:
+            det_payload.append((a_p, p_p))
+            det_scores.append((ft_p, vt_p))
+
     # Step 4B: Batched Quantization-Clearing Direct Oracle Search
+    det_k_submitted = False
     while tracker.remaining > 0 and tg.has_budget(0.95):
         if tracker.used >= tracker.cp50 + target_batch and total_stalls >= max_total_stalls:
             break
         batch_num += 1
         after_cp50 = tracker.used >= tracker.cp50
+
+        # Submit pre-computed deterministic K-polish batch once cp50 is locked (0 FE impact on E; promotes cached hits!)
+        if after_cp50 and not det_k_submitted and det_payload:
+            det_k_submitted = True
+            tracker.eval_batch(det_payload, det_scores, allow_k_tiebreak=True, is_det=True)
 
         # Periodically run a short perturbed TwinModel IG + Compliance sweep when stalled
         if stalls >= 4 and tg.has_budget(0.88):
@@ -4187,6 +5513,11 @@ def run_phase4_direct_polish(
                         break
             stalls = stalls + (0 if walked else 1)
             total_stalls += 1
+
+    # Flush pre-computed deterministic K-polish batch if Phase 4B exited before cp50 (0 risk to E, boosts K on large/normal!)
+    if not det_k_submitted and det_payload:
+        det_k_submitted = True
+        tracker.eval_batch(det_payload, det_scores, allow_k_tiebreak=True, is_det=True)
     return model
 
 
@@ -4220,9 +5551,10 @@ def solve(problem, evaluate, rng):
         model0 = TwinModel(ctx, L_eb, ctx.mips_nom, Bt0, muC0, muD0)
 
         p0_cap = min(0.10, tg.frac_used() + 0.06)
-        seeds0 = build_wf_seeds(model0)
-        seeds0.sort(key=lambda s: s.objective(0.0))
-        st0_main = seeds0[0]
+        seeds0 = build_wf_seeds(model0, modes=(0, 1, 4) if ctx.Cmax else (0, 1, 2))
+        st0_cost = seeds0[-1]
+        seeds0_sorted = sorted(seeds0, key=lambda s: s.objective(0.0))
+        st0_main = seeds0_sorted[0]
         vnd_polish(st0_main, tg, p0_cap, max_passes=3, use_l2_decay=True, allow_n3=False)
 
         if ctx.has_dl and ctx.wS > 0.0:
@@ -4232,9 +5564,7 @@ def solve(problem, evaluate, rng):
             vnd_polish(st0_risk, tg, min(0.12, p0_cap + 0.02), max_passes=2, use_l2_decay=False, allow_n3=False)
             st0_risk = st0_risk.clone(model0)
         else:
-            st0_risk = seeds0[min(1, len(seeds0) - 1)]
-
-        st0_cost = seeds0[min(4, len(seeds0) - 1)]
+            st0_risk = seeds0_sorted[min(1, len(seeds0_sorted) - 1)]
         zero_sols = []
         zero_scores = []
         for s_z in (st0_main, st0_risk, st0_cost):
@@ -4275,8 +5605,11 @@ def solve(problem, evaluate, rng):
         Bt_a, muC_a, muD_a = solve_waterfilling_lp(ctx, diff_id.L_twin, mips_hat, cost_safety=cs_a)
         model_a = TwinModel(ctx, diff_id.L_twin, mips_hat, Bt_a, muC_a, muD_a)
         tracker.sync_twin_metrics(model_a)
-        cap_3a = 0.64 if is_normal_budget else 0.50
-        ig_3a = 18 if is_normal_budget else 12
+        single_wave = is_normal_budget or ctx.is_exact
+        is_large_tight = (not single_wave) and (ctx.n >= 800)
+        # Without duplicate Phase 4 det_payload, cap_3a=0.78 gives full Phase 3A quality AND 17% (0.78..0.95) for Phase 4B!
+        cap_3a = 0.78 if single_wave else (0.36 if is_large_tight else 0.50)
+        ig_3a = 18 if single_wave else (6 if is_large_tight else 12)
         pure_a, pareto_a, best_state = run_phase3_twin_opt(
             ctx,
             model_a,
@@ -4285,7 +5618,9 @@ def solve(problem, evaluate, rng):
             wave_id=1,
             max_ig_rounds=ig_3a,
             prev_best=st0_main,
-            full_k_sweep=(is_normal_budget or ctx.is_exact),
+            full_k_sweep=single_wave,
+            probed_mask=diff_id.probed,
+            sd_log=diff_id.sd_log,
         )
         # Evaluate pure min-F elites FIRST (locks in maximum Efficiency E at cp10!),
         # then verify Compliance Pareto elites immediately afterward!
@@ -4300,7 +5635,7 @@ def solve(problem, evaluate, rng):
                 is_det=True,
             )
         if pareto_a and tracker.remaining > 0:
-            take_ka = pareto_a[: min(8, tracker.remaining)]
+            take_ka = pareto_a[: min(16, tracker.remaining)]
             tracker.eval_batch(
                 [(a, p) for a, p, _, _ in take_ka],
                 [(ft, vt) for _, _, ft, vt in take_ka],
@@ -4309,19 +5644,33 @@ def solve(problem, evaluate, rng):
             )
 
         model_cur = model_a
-        # Tight budget Wave B + Phase 3B (lands BEFORE cp25!)
-        if not ctx.is_exact and not is_normal_budget and tracker.remaining > 40 and tg.has_budget(0.70):
-            wave_b_max_fe = max(0, min(tracker.cp25 - 12 - tracker.used, int(0.22 * ctx.budget) - n_wave_a))
+        # Tight budget Wave B + Phase 3B (size-aware: n<=400 probes 300/300 & gets cap_3b=0.82; large tight stays fast!)
+        wave_b_cap = 0.56 if is_large_tight else 0.64
+        cap_3b = 0.78 if is_large_tight else (0.82 if ctx.n <= 400 else 0.80)
+        ig_3b = 10 if is_large_tight else 16
+        if not ctx.is_exact and not is_normal_budget and tracker.remaining > 40 and tg.has_budget(wave_b_cap):
+            wb_frac = 0.25 if ctx.n <= 400 else 0.22
+            wb_pad = 10 if ctx.n <= 400 else 12
+            wave_b_max_fe = max(0, min(tracker.cp25 - wb_pad - tracker.used, int(wb_frac * ctx.budget) - n_wave_a))
             n_wave_b = diff_id.run_wave(
-                tracker, tg, mips_hat, Bt_a, mips_noisy, max_fe=wave_b_max_fe, cap_frac=0.70, anchor_sol=anchor_sol
+                tracker, tg, mips_hat, Bt_a, mips_noisy, max_fe=wave_b_max_fe, cap_frac=wave_b_cap, anchor_sol=anchor_sol
             )
-            if n_wave_b > 0 and tg.has_budget(0.84):
+            if (n_wave_b > 0 or (ctx.has_dl and ctx.wS > 0.0)) and tg.has_budget(cap_3b):
                 cs_b = 0.996 if diff_id.probed_count >= int(0.45 * ctx.n) else 0.992
                 Bt_b, muC_b, muD_b = solve_waterfilling_lp(ctx, diff_id.L_twin, mips_hat, cost_safety=cs_b)
                 model_b = TwinModel(ctx, diff_id.L_twin, mips_hat, Bt_b, muC_b, muD_b)
                 tracker.sync_twin_metrics(model_b)
                 pure_b, pareto_b, best_state = run_phase3_twin_opt(
-                    ctx, model_b, tg, cap_frac=0.86, wave_id=2, max_ig_rounds=18, prev_best=best_state
+                    ctx,
+                    model_b,
+                    tg,
+                    cap_frac=cap_3b,
+                    wave_id=2,
+                    max_ig_rounds=ig_3b,
+                    prev_best=best_state,
+                    full_k_sweep=True,
+                    probed_mask=diff_id.probed,
+                    sd_log=diff_id.sd_log,
                 )
                 model_cur = model_b
                 if pure_b and tracker.remaining > 0:
@@ -4333,7 +5682,7 @@ def solve(problem, evaluate, rng):
                         is_det=True,
                     )
                 if pareto_b and tracker.remaining > 0:
-                    take_kb = pareto_b[: min(8, tracker.remaining)]
+                    take_kb = pareto_b[: min(16, tracker.remaining)]
                     tracker.eval_batch(
                         [(a, p) for a, p, _, _ in take_kb],
                         [(ft, vt) for _, _, ft, vt in take_kb],
@@ -4364,8 +5713,10 @@ def solve(problem, evaluate, rng):
 
     # Final Oracle-verified Pareto (0.60*Q + 0.15*K) selector (keeps E at pure min-F & S at 100.0!)
     if "model_cur" in locals() and tracker.best_assign is not None:
+        pm_f = diff_id.probed if "diff_id" in locals() else None
+        sd_f = diff_id.sd_log if "diff_id" in locals() else None
         best_a, best_p, best_f_rep, best_ft_rep, best_vt_rep = tracker.select_final_pareto(
-            model_cur, alpha_k=0.28, max_df=0.010
+            model_cur, alpha_k=0.24, max_df=0.0048, probed_mask=pm_f, sd_log=sd_f
         )
     elif getattr(evaluate, "best", None) is not None:
         a_sdk, p_sdk = evaluate.best
