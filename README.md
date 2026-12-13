@@ -6,12 +6,16 @@ Workspace pengembangan Final Project (FP) **Strategi Optimasi Komputasi Awan (SO
 
 | Path | Fungsi |
 |---|---|
-| `solver.py` | Solver utama **DeconvID-WF v5.9** (single-file `.py`, `244.4 KB`, `5.744` baris, `sha256: fa320186d2ff`, siap upload ke SOKA Judge) |
+| `solver.py` | Solver utama **DeconvID-WF v8.0-clean** (single-file `.py`, `322.8 KB`, `7.692` baris, `sha256: 195E11C1EA9FADDF`, bit-exact parity dengan `v8.0` live `#2`, siap upload ke SOKA Judge) |
+| `src/` | Pemecahan modular `solver.py` menjadi 11 file kecil per-fase (`00_header_and_kernel.py` .. `10_phase4_and_main.py`, `84–1.149` baris/file) |
+| `build_solver.py` | Skrip penggabung & verifier byte-identik `src/*.py -> solver.py` (`python build_solver.py --check`) |
+| `versions/` | Arsip kronologis evolusi solver dari `v2.4` hingga `v8.0-clean` (`01_v2.4_foundation.py` .. `07_v8.0_clean.py` + `versions/README.md`) untuk pembelajaran & ujian lisan |
+| `ORAL_EXAM_CHEATSHEET.md` | Ringkasan 1 halaman alur 4 fase, urutan baca modul `src/`, dan 10 Q&A ujian lisan |
 | `bench.py` | Harness benchmark 3-seed lokal memakai `soka.harness.run_solver` resmi (`PUBLIC-6` + `STRESS-6`) |
-| `stress_instances/` | 6 synthetic hidden-like stress instances (`n=1000/m=64`, tight `cost_max`, global `deadline_s`, 4-tier RAM, `±15%` MIPS noise, `deadline=None`) |
+| `stress_instances/` | 6 synthetic hidden-like stress instances (`n=1000..1200/m=64`, tight `cost_max`, global `deadline_s`, 4-tier RAM, `±15%` MIPS noise, `deadline=None`) |
 | `research/analysis_physics.py` | Skrip analisis fisika instance (Empirical-Bayes deconvolution, quantization sensitivity, system-ID bounds) |
 | `soka-kit/soka-kit/` | Kit evaluasi resmi SOKA (`soka_sdk.py`, `judge.py`, `calibration.json`, 6 public instances, dan contoh baseline) |
-| `STRATEGY_CARD_AND_ORAL_GUIDE.md` | Isian Strategy Card siap tempel + peta baris kode `solver.py` (`L1–L5744`) dan panduan ujian lisan |
+| `STRATEGY_CARD_AND_ORAL_GUIDE.md` | Isian Strategy Card siap tempel + peta baris kode `solver.py` (`L1–L7692`) dan panduan ujian lisan |
 
 ## Quickstart untuk Rekan Tim
 
@@ -42,21 +46,22 @@ python -u bench.py solver.py --all --workers 2 --json bench_report.json
 python soka-kit/soka-kit/judge.py run solver.py --instance soka-kit/soka-kit/instances/P-S-N.json --seed 1
 ```
 
-### 3. Ringkasan Baseline Terverifikasi (`v5.9`, `sha256 fa320186d2ff`)
+### 3. Ringkasan Baseline Terverifikasi (`v8.0-clean`, `sha256: 195E11C1EA9FADDF`, clock `1.7 GHz` setara gVisor)
 
 | Suite | Nilai | `Q` | `S` | `E` | `K` | Status |
 |---|---:|---:|---:|---:|---:|---|
-| `PUBLIC-6` (18 run, `--workers 1`) | **97 (A)** (`97.04`) | **99.5** | **100.0** | **98.8** | **83.5** | `18/18 OK`, `401.6s` (`P-R-N=98.1 [Q=100, E=99.9]`, `P-S-T=97.7 [E=99.3]`, `P-G-N=97.6 [K=88.8]`, `P-G-T=97.1 [7.9s]`, `P-R-T Q=100.0`) |
-| `STRESS-6` (18 run, `--workers 2`) | **100 (A)** | **100.0** | **100.0** | **99.7** | **100.0** | `18/18 OK`, `303.4s` (`S-R3-RAM F=1.2861 [27.8s]`, `S-G3-CAP F=1.6460 [Pen=0, 10024 FE]`, `S-S3-BIG 10117 FE`, `S-TIGHT-DL F=1.0042`) |
+| `PUBLIC-6` (18 run, `--workers 1`, `1.7 GHz`) | **97 (A)** | **99.6** | **100.0** | **98.9** | **82.9** | `18/18 OK`, `S = 100.0` di 6/6 instance (`P-S-T=97.8`, `P-R-N=97.7`, `P-G-N=97.6 [Q=99.7]`, `P-G-T=97.2`, `P-R-T=96.2 [Q=100.0, F=1.3985]`, `P-S-N=95.6`) |
+| `STRESS-6` (18 run, `--workers 2`, `1.7 GHz`) | **100 (A)** | **100.0** | **100.0** | **99.9** | **100.0** | `18/18 OK` (`S-G3-CAP=100.0 [F=1.6092]`, `S-R3-RAM=100.0 [F=1.2655, Pen=0]`, `S-S3-BIG=100.0 [F=1.9043]`, `S-TIGHT-DL=99.9 [F=0.9995, Pen=0, cp10=1.1799]`, `S-S2-NOISE=100.0 [F=1.4332, SLA=0.0682]`, `S-NO-DL=100.0 [F=1.8772]`) |
+| `0.58×` gVisor CPU Sim (`~0.98 GHz` efektif) | **OK** (`96.941`) | **99.48** | **100.0** | **98.79** | **82.91** | `8/8 OK`, `0` TLE (`P-G-T=97.67 [K=91.31]`, `P-G-N=97.56 [K=87.03]`, `S-R3-RAM=100.00 [FE=1209]`, `S-S3-BIG=100.00 [F=1.9052, FE=1295]`) |
 
-## Arsitektur Singkat `solver.py`
+## Arsitektur Singkat `solver.py` (`7.692` baris)
 
-1. **Kernel, Fast Dedup, Anti-Goodhart `E[SLA]` & Pelacak Oracle (`L1–L585`):** Guard 1-thread BLAS/OMP, `canonicalize_prio` fast-path bitmask `O(n)`, `sol_key` pure-C `array("i"/"f")` + blake2b, `_build_robust_dl_margin` (`0.70%` + `sd_log`), `expected_sla_analytic` (Gaussian per-PE `Phi((fin-dl)/sigma_fin)`), dan `OracleTracker.select_final_pareto` bertambat `best_f_det` (`alpha_k=0.24, max_df=0.0048`, `S = 100.0`).
-2. **Phase 0 (`L586–L694`):** Empirical-Bayes EM deconvolution pada kernel kuantil 20×26 (`calibration.json`) + anchor Phase 0 (bypass otomatis bila `info_mode == "exact"`).
-3. **Phase 1 (`L1520–L2191`):** Symmetry-exact VM-MIPS Canary (6–8 FE, 0% FP) + bridged multi-band system-ID bila terdeteksi noise kecepatan VM.
-4. **Phase 2 (`L2192–L2890`):** Interference-free differential task-length ID berperingkat VOI (`O(1)` 24-step bisection + Log-Normal MAP shrinkage) + Wave B adaptif ukuran (`0.25` untuk `n <= 400`, `0.22` untuk `n > 400`) + kalibrasi skala 0-FE terhadap anchor Phase 0.
-5. **Phase 3 (`L2891–L5105`):** Water-Filling LP (`scipy.optimize.linprog` HiGHS) + incremental `O(1)` `TwinState` VND (cache `vms_by_B/C`, `elig_sets`, selektif `build_wf_seeds`, fast-path `O(k)` zero-late pada Moore-Hodgson, Tail-Anchor Tardiness-Aware MH) + **Generalized Speed-Tardiness Swap (`k-for-1`)** + **MI-Conserving 1-for-k Pack Swap (`k=1..14`)** + **Wave-1 Risk-Shield QMC (`u_share >= 0.09`)** + **3-Phase Active DI-Compression Pull** (`wI=0` Unlock -> `wI=2.2, wS=2.5, L2-decay` Active Pull -> 2-Point Pareto-Knee Polish) + Fresh `3.20×` Escape Seed.
-6. **Phase 4 (`L5106–L5744`):** Residual micro-probe (Step 4A) + deterministic Pull-Knee hanya bila Step 4A mengkalibrasi ulang Twin (`model_recalibrated=True`) + batched quantization-clearing direct polish (Step 4B) + `select_final_pareto`.
+1. **Kernel, 0-FE `A1/R1`, Anti-Goodhart `E[SLA]` & Pelacak Oracle (`L1–L624`):** Guard 1-thread BLAS/OMP, `TimeGuard` (`0.74/0.80`), `canonicalize_prio` fast-path bitmask `O(n)`, `sol_key` pure-C `array("i"/"f")` + blake2b, `_estimate_a1_r1_spans` (rekonstruksi 0-FE `A1/R1`), `_build_robust_dl_margin` (`0.70%` + `sd_log`), `expected_sla_analytic`, dan `OracleTracker.select_final_pareto` adaptif (`alpha_k in [0.15, 0.28]`, `max_df in [0.0026, 0.0054]`, bertambat `best_f_det`, `S = 100.0`).
+2. **Phase 0 (`L625–L733`):** Empirical-Bayes EM deconvolution pada kernel kuantil 20×26 (`calibration.json`) + anchor Phase 0 dengan 6-mode `build_wf_seeds` dan `allow_anchor_pin = ctx.is_exact` (bypass otomatis bila `info_mode == "exact"`).
+3. **Phase 1 (`L1564–L2155`):** Helper simulasi VM terpadu `_vm_sim_raw` (`L1710`) + Symmetry-exact VM-MIPS Canary (6–8 FE, 0% FP) + bridged multi-band system-ID bila terdeteksi noise kecepatan VM, merekam `out_recs` untuk penyempurnaan gabungan Phase 2.
+4. **Phase 2 (`L2156–L2778`):** Interference-free differential task-length ID berperingkat VOI (1-task-per-source, 1 sub-batch per IPC, `O(1)` 24-step bisection + Log-Normal MAP shrinkage), **Wave B `high_ram_first=True`** (`wb_frac=0.244`, `wb_pad=14`) dengan `min_snr` adaptif, **0-FE Gauge-Pinned Joint Gauss-Seidel Refinement** (`joint_gauss_seidel_refine`, aktif khusus saat `mips_noisy == True` dengan `gm=1.0` & `is_reinv=True`), serta kalibrasi skala 0-FE berguard `sign_clash`.
+5. **Phase 3 & Section 7B (`L2779–L6880`):** Water-Filling LP (`scipy.optimize.linprog` HiGHS dengan `cost_safety` & `deadline_safety`) + incremental `O(1)` `TwinState` VND (`N1/N2/N3/N2_SLA`), Tail-Anchor Tardiness-Aware Moore-Hodgson, Exact `O(k)` 1-Drop / `O(k^2)` 2-Drop, Exact 2-PE Partition-to-Priority Optimizer, Speed-Tardiness Swap, MI-Conserving 1-for-k Pack Swap, Active DI-Compression Pull, Homotopy MHSA & ε-Constraint, dan **Virtual `1-PE` `FastCoreState` (`_run_fast_core_sa`)** untuk dekomposisi VM multi-PE dengan start-time interleaving eksak.
+6. **Phase 4 (`L6881–L7692`):** Residual micro-probe (Step 4A) + **Step 4A-bis terkalibrasi gVisor (`1.7 GHz`)**: `cap_3b` relatif (`+0.20` CPU), VND 1-pass deterministik, 3-sweep Homotopy MHSA (`mhsa_cap=0.875`, `it_4` sesuai `cpu_limit_s`), **2-Rung Selectable-Band ε-Constraint Iso-SLA Compression (`dF <= 0.0052`)**, **Additive `FastCoreState` multi-PE polish** (sebelum Sweep 3 & `ep_f`), Exact Drops & 2-PE Polish + batched quantization-clearing direct polish terjamin (Step 4B `0.875..0.95`) + `select_final_pareto` adaptif.
 
 ## Batasan Wajib Saat Mengembangkan `solver.py`
 
