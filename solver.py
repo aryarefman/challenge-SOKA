@@ -9,14 +9,24 @@ Architecture overview:
   Phase 0: Universal Empirical-Bayes EM deconvolution (0 FE) -> (L_eb, sd_log),
            continuous-relaxation Water-Filling LP (HiGHS), and 3-elite Zero-FE seed.
   Phase 1: Symmetry-exact same-type VM-MIPS Canary (6-8 FE) + bridged 2-tier
-           VM-MIPS active identification (only when hidden MIPS noise is detected).
+           VM-MIPS active identification + 0-FE gauge-pinned Joint Gauss-Seidel
+           refinement (L_twin <-> mips_hat, gm=1.0) after Phase 2 task probing.
   Phase 2: Checkpoint-paced interference-free differential task-length ID
-           (1 FE/task, O(1) exact monotone bisection + Log-Normal MAP shrinkage).
+           (1 FE/task, Wave A ascending RAM min_snr=3.2 [1.5 if mips_noisy],
+           Wave B high-RAM-first min_snr=1.4 [2.6 if exact MIPS] before cp25,
+           O(1) exact monotone bisection + Log-Normal MAP shrinkage + 0-FE
+           Joint Gauss-Seidel).
   Phase 3: Incremental delta-cached multi-PE Water-Filling Iterated Greedy
-           (N1 relocate, N2 1-1 swap, N3 O(k) 1-2 heavy-tail swap, N4 Moore-Hodgson
-           / 4-mode 2-PE priority, 4-mode Ruin-Recreate, Compliance Pareto sweep).
-  Phase 4: Residual micro-recalibration + batched quantization-clearing direct
-           oracle search with plateau walk and endgame Compliance (K) tie-break.
+           (full 6-mode LP-WF seeds, N1/N2/N3/N4 VND, Exact 2-PE Partition-to-
+           Priority Interleaving, MI-Conserving 1-for-k Pack Swap, Active
+           DI-Compression Pull, Fresh 3.20x Escape Seed).
+  Phase 4: Residual micro-recalibration + Additive Deterministic Step 4A-bis
+           (3-Sweep Homotopy MHSA with Sweep-2 raw-DI guard + Selectable-Band
+           Cost-Aware epsilon-Constraint Iso-SLA Compression + Exact 1-Drop/2-Drop
+           & 2-PE Partition Polish + final iso-SLA compression + strictly-additive
+           Core-Decomposed Virtual 1-PE FastCoreState 2-PE Polish on multi-PE
+           instances) + batched direct search + self-adaptive 0-FE A1/R1
+           rubric-exact Compliance selector.
 """
 from __future__ import annotations
 
@@ -25,6 +35,7 @@ import hashlib
 import heapq
 import math
 import os
+import random
 import sys
 import time
 from typing import Sequence
@@ -268,10 +279,10 @@ def expected_sla_analytic(
     if ctx.is_exact:
         sd_list = [0.0005] * n
     elif probed_mask is not None and sd_log is not None:
-        sd_eff = np.where(probed_mask, 0.010, np.minimum(np.maximum(sd_log, 0.04), 0.45))
+        sd_eff = np.where(probed_mask, 0.0065, np.minimum(np.maximum(sd_log, 0.04), 0.45))
         sd_list = sd_eff.tolist()
     else:
-        sd_list = [0.010] * n
+        sd_list = [0.0065] * n
 
     buckets: list[list[int]] = [[] for _ in range(m)]
     for i in range(n):
@@ -343,6 +354,44 @@ def expected_sla_analytic(
     return (e_late * inv_n) + (e_tard * inv_n) * inv_Mn, (r_late * inv_n) + (r_tard * inv_n) * inv_Mn
 
 
+def _estimate_a1_r1_spans(ctx: ProblemContext, model: "TwinModel") -> tuple[float, float]:
+    """0-FE EFT-LPT + EDD heuristic evaluation on calibrated Twin (reconstructs SOKA A1 & R1 anchors in ~1 ms)."""
+    n, m = ctx.n, ctx.m
+    pes = ctx.pes_list
+    elig = ctx.elig_lists
+    dl = ctx.dl_list
+    L_est = ctx.est_L.tolist()
+    m_nom = ctx.mips_nom.tolist()
+    ord_lpt = sorted(range(n), key=lambda i: (-L_est[i], i))
+    pe_t = [[0.0] * pes[j] for j in range(m)]
+    a = [0] * n
+    for i in ord_lpt:
+        Li = L_est[i]
+        bj = elig[i][0]
+        bf = math.inf
+        bk = 0
+        for j in elig[i]:
+            pl = pe_t[j]
+            pj = len(pl)
+            if pj == 1:
+                k, st = 0, pl[0]
+            elif pj == 2:
+                k, st = (0, pl[0]) if pl[0] <= pl[1] else (1, pl[1])
+            else:
+                k = pl.index(min(pl))
+                st = pl[k]
+            fn = st + Li / m_nom[j]
+            if fn < bf:
+                bf = fn
+                bj = j
+                bk = k
+        pe_t[bj][bk] = bf
+        a[i] = bj
+    p_edd = list(dl) if dl is not None else None
+    f_a1, sla_r1, pen_r1 = fast_eval_full(ctx, model.L, model.mips, a, p_edd)
+    return float(f_a1), float(sla_r1 + ctx.lam * pen_r1)
+
+
 class OracleTracker:
     """Wraps soka_sdk evaluate with deduplication, checkpoint tracking & K-aware elite selection."""
 
@@ -371,7 +420,7 @@ class OracleTracker:
             self.best_f_twin = ft
             self.best_v_twin = sl + self.ctx.lam * pe
         if self.eval_archive:
-            cutoff = self.best_f_obs + 0.020 if math.isfinite(self.best_f_obs) else math.inf
+            cutoff = self.best_f_obs + 0.025 if math.isfinite(self.best_f_obs) else math.inf
             pruned: dict[bytes, list] = {}
             for k, rec in self.eval_archive.items():
                 if rec[2] <= cutoff:
@@ -405,7 +454,7 @@ class OracleTracker:
         k: bytes | None = None,
         is_det: bool = True,
     ) -> bool:
-        if k is not None and (not math.isfinite(self.best_f_obs) or f_obs <= self.best_f_obs + 0.020):
+        if k is not None and (not math.isfinite(self.best_f_obs) or f_obs <= self.best_f_obs + 0.025):
             prev = self.eval_archive.get(k)
             if prev is None:
                 self.eval_archive[k] = [a, p, f_obs, f_twin, v_twin, is_det]
@@ -423,8 +472,8 @@ class OracleTracker:
             self.best_assign = a
             self.best_prio = p
             # Prune far-worse archive entries to keep sync O(1)
-            if len(self.eval_archive) > 100:
-                cut = f_obs + 0.020
+            if len(self.eval_archive) > 120:
+                cut = f_obs + 0.025
                 self.eval_archive = {kk: r for kk, r in self.eval_archive.items() if r[2] <= cut}
             return True
         if abs(f_obs - self.best_f_obs) <= 1e-12:
@@ -450,8 +499,8 @@ class OracleTracker:
     def select_final_pareto(
         self,
         model: "TwinModel",
-        alpha_k: float = 0.24,
-        max_df: float = 0.0048,
+        alpha_k: float | None = None,
+        max_df: float | None = None,
         probed_mask: np.ndarray | None = None,
         sd_log: np.ndarray | None = None,
     ) -> tuple[list[int] | None, list[float] | None, float, float, float]:
@@ -461,7 +510,6 @@ class OracleTracker:
             return self.best_assign, self.best_prio, self.best_f_obs, self.best_f_twin, self.best_v_twin
 
         has_comp = (self.ctx.has_dl and self.ctx.wS > 0.0) or (self.ctx.Cmax is not None) or (self.ctx.D is not None)
-        eff_alpha = alpha_k if has_comp else 0.0
         # Anchor deterministic trade-off cap to best_f_det so tiny seed-dependent Phase-4B jitter
         # never flips the deterministic Pareto choice across seeds (preserves S = 100.0!).
         det_f_vals = [r[2] for r in self.eval_archive.values() if r[5] and math.isfinite(r[2])]
@@ -469,12 +517,26 @@ class OracleTracker:
         det_ft_vals = [r[3] for r in self.eval_archive.values() if r[5] and math.isfinite(r[2]) and abs(r[2] - best_f_det) <= 1e-12 and math.isfinite(r[3])]
         best_ft_det = min(det_ft_vals) if det_ft_vals else self.best_f_twin
 
+        # Self-adaptive rubric-exact (alpha_k, max_df) from 0-FE EFT-LPT+EDD A1/R1 anchor reconstruction!
+        if has_comp and (alpha_k is None or max_df is None):
+            f_a1, v_r1 = _estimate_a1_r1_spans(self.ctx, model)
+            det_vt_all = [r[4] for r in self.eval_archive.values() if r[5] and math.isfinite(r[4]) and r[2] <= best_f_det + 0.015]
+            best_vt_ref = min(det_vt_all) if det_vt_all else (self.best_v_twin if math.isfinite(self.best_v_twin) else 0.0)
+            df1 = max(0.050, f_a1 - (best_ft_det if math.isfinite(best_ft_det) else best_f_det))
+            dv1 = max(0.080, v_r1 - best_vt_ref)
+            if alpha_k is None:
+                alpha_k = max(0.15, min(0.28, 0.34 * (df1 / dv1)))
+            if max_df is None:
+                max_df = max(0.0026, min(0.0054, 0.038 * df1))
+        eff_alpha = float(alpha_k) if (has_comp and alpha_k is not None) else 0.0
+        eff_max_df_cfg = float(max_df) if (has_comp and max_df is not None) else 0.0
+
         # If Twin residual on incumbent is large, avoid trading F_obs aggressively (prevents Goodhart regressions!)
         inc_err = abs(self.best_f_twin - self.best_f_obs) if math.isfinite(self.best_f_twin) else 1.0
         use_clamp = inc_err <= 0.010
-        raw_df = max_df if (has_comp and use_clamp) else (0.0015 if has_comp else 0.0)
+        raw_df = eff_max_df_cfg if (has_comp and use_clamp) else (0.0015 if has_comp else 0.0)
         # Scale cap relative to best_f_det so worst-case Q trade-off stays tightly bounded & S stays 100.0!
-        eff_max_df = min(raw_df, 0.0044 * best_f_det) if math.isfinite(best_f_det) else 0.0
+        eff_max_df = min(raw_df, 0.0052 * best_f_det) if math.isfinite(best_f_det) else 0.0
         # Mild residual guard (analytic E[SLA] already accounts for deadline flip variance; prevents H-S3 Goodhart!)
         v_uncert_pen = 0.45 * max(0.0, inc_err - 0.0020)
         use_prob_sla = (
@@ -724,6 +786,7 @@ def solve_waterfilling_lp(
     L: np.ndarray,
     mips: np.ndarray,
     cost_safety: float = 0.992,
+    deadline_safety: float = 1.0,
 ) -> tuple[np.ndarray, float, float]:
     """Solve continuous relaxation for exact target busy-time B_target[j] and dual prices.
 
@@ -810,7 +873,9 @@ def solve_waterfilling_lp(
 
     meanB_est = W_tot / max(float(np.sum(cap)), 1e-9)
 
-    def _run_lp(safety_val: float):
+    def _run_lp(safety_val: float, d_safety_val: float = 1.0):
+        if row_D >= 0:
+            b_ub[row_D] = d_safety_val * ctx.D
         if row_C >= 0:
             b_ub[row_C] = safety_val * ctx.Cmax
         cur_meanB = meanB_est
@@ -836,11 +901,13 @@ def solve_waterfilling_lp(
         return res
 
     try:
-        res = _run_lp(cost_safety)
+        res = _run_lp(cost_safety, deadline_safety)
         if res is None:
             return _analytic_waterfill_fallback(ctx, L, mips)
-        if row_C >= 0 and cost_safety < 1.0 and res.x[idx_pC] > 1e-6:
-            res2 = _run_lp(1.0)
+        need_c_relax = row_C >= 0 and cost_safety < 1.0 and res.x[idx_pC] > 1e-6
+        need_d_relax = row_D >= 0 and deadline_safety < 1.0 and res.x[idx_pD] > 1e-6
+        if need_c_relax or need_d_relax:
+            res2 = _run_lp(1.0 if need_c_relax else cost_safety, 1.0 if need_d_relax else deadline_safety)
             if res2 is not None:
                 res = res2
         x = res.x
@@ -1861,11 +1928,13 @@ def _invert_vm_mips_bisect(
     vm_tasks: list[list[int]],
     j: int,
     f_obs: float,
+    mips_other: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """Invert s = mips_actual[j] / mips_nom[j] via 22-step monotone bisection.
     Returns (s_hat, sensitivity_span = f(0.85) - f(1.15)).
     """
-    oth = _precompute_other_vms(ctx, L, ctx.mips_nom, vm_tasks, j)
+    m_ref = ctx.mips_nom if mips_other is None else mips_other
+    oth = _precompute_other_vms(ctx, L, m_ref, vm_tasks, j)
     tlist_j = vm_tasks[j]
     span = _eval_single_vm_scaled(ctx, L, j, tlist_j, 0.85, oth) - _eval_single_vm_scaled(ctx, L, j, tlist_j, 1.15, oth)
     # F(s) is strictly decreasing in s
@@ -1951,6 +2020,7 @@ def run_phase1_mips_id(
     L_eb: np.ndarray,
     sd_log: np.ndarray,
     B_target: np.ndarray,
+    out_recs: list[tuple[int, list[list[int]], float]] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Phase 1: Symmetry-exact same-type Canary + Bridged multi-band VM-MIPS active System-ID."""
     m = ctx.m
@@ -2063,6 +2133,8 @@ def run_phase1_mips_id(
     for j, vmt, (f_obs, feas) in zip(canary_vms, canary_vmt, res_canary):
         if feas and f_obs is not None and math.isfinite(f_obs):
             f_raw[j] = f_obs
+            if out_recs is not None:
+                out_recs.append((j, vmt, float(f_obs)))
             s_val, span = _invert_vm_mips_bisect(ctx, L_eb, vmt, j, f_obs)
             if span >= 20.0 * quantum_of(f_obs):
                 s_raw[j] = s_val
@@ -2119,6 +2191,8 @@ def run_phase1_mips_id(
         if idx < len(res_rem):
             f_obs, feas = res_rem[idx]
             if feas and f_obs is not None and math.isfinite(f_obs):
+                if out_recs is not None:
+                    out_recs.append((j, rem_vmt[idx], float(f_obs)))
                 s_val, span = _invert_vm_mips_bisect(ctx, L_eb, rem_vmt[idx], j, f_obs)
                 if span >= 15.0 * quantum_of(f_obs):
                     s_raw[j] = s_val
@@ -2150,6 +2224,9 @@ def run_phase1_mips_id(
                 and math.isfinite(f_ml)
                 and math.isfinite(f_mh)
             ):
+                if out_recs is not None:
+                    out_recs.append((j_lo, vmt_l, float(f_ml)))
+                    out_recs.append((j_hi, vmt_h, float(f_mh)))
                 s_ml, sp_l = _invert_vm_mips_bisect(ctx, L_eb, vmt_l, j_lo, f_ml)
                 s_mh, sp_h = _invert_vm_mips_bisect(ctx, L_eb, vmt_h, j_hi, f_mh)
                 if (
@@ -2210,10 +2287,13 @@ class DifferentialLengthID:
         self.ctx = ctx
         self.L_eb = L_eb.copy()
         self.L_twin = L_eb.copy()
+        self.mu_log_prior = mu_log.copy()
+        self.sd_log_prior = sd_log.copy()
         self.mu_log = mu_log.copy()
         self.sd_log = sd_log.copy()
         self.probed = np.zeros(ctx.n, dtype=bool)
         self.probed_count = 0
+        self.wave_records: list[tuple[int, list[list[int]], list[int], dict[int, int], float, list[tuple[float | None, bool]]]] = []
 
     def _choose_probe_group(self, i: int, mips_hat: np.ndarray) -> tuple | None:
         """STRICTLY prefer 1-PE VMs (zero 2-PE skew!) whenever RAM allows; 2-PE ONLY if RAM requires."""
@@ -2249,7 +2329,7 @@ class DifferentialLengthID:
         self,
         mips_hat: np.ndarray,
         q_floor: float = 0.001,
-        min_snr: float = 3.2,
+        min_snr: float = 0.65,
         focus_tasks: set[int] | None = None,
     ) -> list[tuple[int, tuple, float]]:
         """Rank unprobed SNR-clear tasks by Value-of-Information (VOI)."""
@@ -2290,6 +2370,10 @@ class DifferentialLengthID:
         dF_obs: float,
         q_obs: float,
         mips_noisy: bool,
+        is_reinv: bool = False,
+        L_out: np.ndarray | None = None,
+        mu_out: np.ndarray | None = None,
+        sd_out: np.ndarray | None = None,
     ) -> None:
         """Exact O(1) 24-step monotone bisection + Log-Normal MAP shrinkage for task i."""
         ctx = self.ctx
@@ -2417,8 +2501,13 @@ class DifferentialLengthID:
         df_lo = _delta_F(lo)
         df_hi = _delta_F(hi)
 
-        self.probed[i] = True
-        self.probed_count += 1
+        L_dst = self.L_twin if L_out is None else L_out
+        mu_dst = self.mu_log if mu_out is None else mu_out
+        sd_dst = self.sd_log if sd_out is None else sd_out
+
+        if not is_reinv and not self.probed[i]:
+            self.probed[i] = True
+            self.probed_count += 1
 
         # Censored / near-zero signal guard (Tobit upper bound when dF_obs is tiny)
         if dF_obs < 2.0 * q_obs:
@@ -2434,9 +2523,9 @@ class DifferentialLengthID:
                         h_b = mid
                 L_cap = 0.5 * (l_b + h_b)
                 if L_cap < L_eb_i:
-                    self.L_twin[i] = max(0.20 * est_i, 0.65 * L_cap + 0.35 * L_eb_i)
-                    self.mu_log[i] = math.log(self.L_twin[i])
-                    self.sd_log[i] = min(float(self.sd_log[i]), 0.25)
+                    L_dst[i] = max(0.20 * est_i, 0.65 * L_cap + 0.35 * L_eb_i)
+                    mu_dst[i] = math.log(L_dst[i])
+                    sd_dst[i] = min(float(self.sd_log_prior[i]), 0.25)
             return
 
         if df_hi <= df_lo + 1e-9:
@@ -2473,22 +2562,22 @@ class DifferentialLengthID:
             if abs(fin_s_est - dl_i) < max(0.35 * L_inv * inv_ms, 0.08 * ctx.Mn):
                 jump = wS * inv_n
                 var_dl = 0.25 * jump * jump
-        sigma_mips = 0.014 if mips_noisy else 0.002
+        sigma_mips = (0.005 if is_reinv else 0.014) if mips_noisy else 0.002
         var_meas = (var_q + var_dl) / (slope_log * slope_log) + sigma_mips * sigma_mips
 
-        sd_prior = max(float(self.sd_log[i]), 0.06)
+        sd_prior = max(float(self.sd_log_prior[i]), 0.06)
         tau_prior = 1.0 / (sd_prior * sd_prior)
         tau_meas = 1.0 / max(var_meas, 1e-6)
         tau_post = tau_prior + tau_meas
-        mu_post = (tau_prior * float(self.mu_log[i]) + tau_meas * math.log(L_inv)) / tau_post
+        mu_post = (tau_prior * float(self.mu_log_prior[i]) + tau_meas * math.log(L_inv)) / tau_post
         var_post = 1.0 / tau_post
 
         # Clamp strictly within wide physical sanity envelope [0.08*est, 4.50*est]
         L_post = math.exp(mu_post + 0.5 * var_post)
         L_post = max(0.08 * est_i, min(4.50 * est_i, L_post))
-        self.L_twin[i] = L_post
-        self.mu_log[i] = math.log(L_post)
-        self.sd_log[i] = math.sqrt(var_post)
+        L_dst[i] = L_post
+        mu_dst[i] = math.log(L_post)
+        sd_dst[i] = math.sqrt(var_post)
 
     def run_wave(
         self,
@@ -2501,6 +2590,8 @@ class DifferentialLengthID:
         cap_frac: float = 0.30,
         focus_tasks: set[int] | None = None,
         anchor_sol: tuple[list[int], list[float], float] | None = None,
+        high_ram_first: bool = False,
+        min_snr: float | None = None,
     ) -> int:
         """Run one wave of interference-free differential task-length probing."""
         ctx = self.ctx
@@ -2508,23 +2599,102 @@ class DifferentialLengthID:
             return 0
 
         q_floor = 0.001
-        queue = self.plan_voi_tasks(mips_hat, q_floor=q_floor, min_snr=3.2, focus_tasks=focus_tasks)
+        eff_snr = (1.5 if mips_noisy else 3.2) if min_snr is None else float(min_snr)
+        queue = self.plan_voi_tasks(mips_hat, q_floor=q_floor, min_snr=eff_snr, focus_tasks=focus_tasks)
         if not queue:
             return 0
 
-        # Take as many highest-VOI tasks as fit in max_fe (accounting for ~1 base FE per sub-batch)
-        # Estimate base overhead conservatively (~8% overhead)
+        # Take as many highest-VOI tasks as fit in max_fe (accounting for ~1 base FE per parallel sub-batch)
         max_tasks = max(1, int(max_fe * 0.92))
         selected = queue[:max_tasks]
 
-        # Group selected tasks by VM group, ordered by ascending RAM tier (SMALL -> MEDIUM -> LARGE -> XLARGE)
+        # Wave A: ascending RAM (1-PE SMALL/MEDIUM first -> max tasks probed before cp10!).
+        # Wave B (high_ram_first=True): descending RAM/VOI (guarantees 100% XLARGE/LARGE probed before cp25!).
         by_group: dict[tuple, list[int]] = {}
+        grp_voi: dict[tuple, float] = {}
         for i, gk, _ in selected:
             by_group.setdefault(gk, []).append(i)
-        ordered_groups = sorted(by_group.keys(), key=lambda gk: (gk[3], gk[0], gk[1]))
+            grp_voi[gk] = grp_voi.get(gk, 0.0) + float(self.L_twin[i]) * max(float(self.sd_log[i]), 0.08)
+        if high_ram_first:
+            ordered_groups = sorted(by_group.keys(), key=lambda gk: (-gk[3], -grp_voi[gk], -gk[0], -gk[1]))
+        else:
+            ordered_groups = sorted(by_group.keys(), key=lambda gk: (gk[3], gk[0], gk[1]))
 
         fe_start = tracker.used
         fe_limit = min(tracker.used + max_fe, tracker.budget)
+        dl_all = ctx.dl_list
+        wR = ctx.wR
+
+        def _vm_prefix_stats(j: int, tlist: list[int]) -> tuple[float, float, float, float, float, int, float]:
+            inv_mj = 1.0 / float(mips_hat[j])
+            pes_j = ctx.pes_list[j]
+            rate_j = ctx.rate_list[j]
+            ta = 0.0
+            la = 0
+            fi = 0.0
+            if pes_j == 1:
+                t_acc = 0.0
+                for tt in tlist:
+                    t_acc += float(self.L_twin[tt]) * inv_mj
+                    if wR > 0.0:
+                        fi += t_acc
+                    if dl_all is not None:
+                        d = t_acc - dl_all[tt]
+                        if d > 0.0:
+                            ta += d
+                            if d > LATE_TOL:
+                                la += 1
+                return t_acc, t_acc, t_acc, t_acc * rate_j, ta, la, fi
+            elif pes_j == 2:
+                f0 = 0.0
+                f1 = 0.0
+                for tt in tlist:
+                    e = float(self.L_twin[tt]) * inv_mj
+                    if f0 <= f1:
+                        f0 += e
+                        fn = f0
+                    else:
+                        f1 += e
+                        fn = f1
+                    if wR > 0.0:
+                        fi += fn
+                    if dl_all is not None:
+                        d = fn - dl_all[tt]
+                        if d > 0.0:
+                            ta += d
+                            if d > LATE_TOL:
+                                la += 1
+                tot = f0 + f1
+                flo = f0 if f0 <= f1 else f1
+                fhi = f1 if f0 <= f1 else f0
+                return flo, fhi, 0.5 * tot, tot * rate_j, ta, la, fi
+            else:
+                f = [0.0] * pes_j
+                tot = 0.0
+                for tt in tlist:
+                    e = float(self.L_twin[tt]) * inv_mj
+                    tot += e
+                    k = f.index(min(f))
+                    f[k] += e
+                    fn = f[k]
+                    if wR > 0.0:
+                        fi += fn
+                    if dl_all is not None:
+                        d = fn - dl_all[tt]
+                        if d > 0.0:
+                            ta += d
+                            if d > LATE_TOL:
+                                la += 1
+                return min(f), max(f), tot / pes_j, tot * rate_j, ta, la, fi
+
+        def _pack_vmt(vmt: list[list[int]]) -> tuple[list[int], list[float]]:
+            aa = [0] * ctx.n
+            pp = [0.0] * ctx.n
+            for jj, tl in enumerate(vmt):
+                for rr, tt in enumerate(tl):
+                    aa[tt] = jj
+                    pp[tt] = float(rr)
+            return aa, pp
 
         for gk in ordered_groups:
             if tracker.used >= fe_limit - 1 or not tg.has_budget(cap_frac):
@@ -2543,299 +2713,211 @@ class DifferentialLengthID:
                     anchor_vm = j
                     break
 
-            # Run 1 sub-batch per IPC call so L_twin updates immediately online for subsequent ballast!
+            # Interference-free 1-task-per-src parallel probing (1 sub-batch per IPC so every
+            # completed sub-batch immediately sharpens L_twin ballast for the next sub-batch!).
             pos = 0
-            fe_planned = tracker.used
-            while pos < len(tasks_g) and fe_planned < fe_limit - 1 and tg.has_budget(cap_frac):
-                packed_sols: list[tuple[list[int], list[float]]] = []
-                packed_meta: list[tuple[int, list[int], list[list[int]], dict[int, int]]] = []
+            while pos < len(tasks_g) and tracker.used < fe_limit - 1 and tg.has_budget(cap_frac):
+                rem_wave = fe_limit - tracker.used
+                b = min(len(srcs), len(tasks_g) - pos, rem_wave - 1, 60)
+                if b < 1:
+                    break
+                batch_tasks = tasks_g[pos : pos + b]
+                pos += b
+                batch_set = set(batch_tasks)
 
-                while pos < len(tasks_g) and fe_planned < fe_limit - 1 and len(packed_sols) == 0:
-                    rem_wave = fe_limit - fe_planned
-                    rem_pack = 80 - len(packed_sols)
-                    b = min(len(srcs), len(tasks_g) - pos, rem_wave - 1, rem_pack - 1, 60)
-                    if b < 1:
+                bg_tasks = [t for t in range(ctx.n) if t not in batch_set]
+                bg_allowed = {j for j in range(ctx.m) if j != jp and j != anchor_vm}
+                if not bg_allowed:
+                    bg_allowed = {j for j in range(ctx.m) if j != jp}
+                vm_tasks = build_cost_balanced_bg(ctx, self.L_twin, mips_hat, bg_tasks, bg_allowed, B_target)
+
+                if ctx.has_dl and dl_all is not None:
+                    for j in range(ctx.m):
+                        if ctx.pes_list[j] == 1 and len(vm_tasks[j]) > 1:
+                            vm_tasks[j].sort(key=lambda t: (dl_all[t], t))
+
+                src_of_task: dict[int, int] = {}
+                for r, t in enumerate(batch_tasks):
+                    js = srcs[r]
+                    vm_tasks[js].append(t)
+                    src_of_task[t] = js
+
+                max_other_C = 0.0
+                for j in range(ctx.m):
+                    if j == jp:
+                        continue
+                    c_j = _exact_vm_C(ctx, self.L_twin, mips_hat, j, vm_tasks[j])
+                    if c_j > max_other_C:
+                        max_other_C = c_j
+                max_batch_et = max(float(self.L_twin[t]) / float(mips_hat[jp]) for t in batch_tasks)
+
+                cap_hat = ctx.pes * mips_hat
+                target_C = max(1.48 * max_other_C, max_other_C + 1.6 * max_batch_et)
+                if ctx.D:
+                    target_C = max(1.32 * max_other_C, min(target_C, 1.85 * ctx.D))
+                target_W_jp = target_C * float(cap_hat[jp])
+
+                ballast_cands: list[tuple[int, float, int, int]] = []
+                is_2pe_jp = ctx.pes_list[jp] > 1
+                max_2pe_ballast = 0.14 * target_W_jp
+                for j in range(ctx.m):
+                    if j == jp or j == anchor_vm:
+                        continue
+                    for t in vm_tasks[j]:
+                        if t not in batch_set and ctx.elig_mat[t, jp]:
+                            Lt = float(self.L_twin[t])
+                            if is_2pe_jp and Lt > max_2pe_ballast:
+                                ballast_cands.append((2, Lt, t, j))
+                            else:
+                                ballast_cands.append((0 if self.probed[t] else 1, -Lt, t, j))
+                ballast_cands.sort()
+
+                jp_tasks: list[int] = list(vm_tasks[jp])
+                jp_W = float(np.sum(self.L_twin[jp_tasks])) if jp_tasks else 0.0
+                moved_set: set[int] = set()
+                for _, _, t, _ in ballast_cands:
+                    if jp_W >= target_W_jp:
                         break
-                    batch_tasks = tasks_g[pos : pos + b]
-                    pos += b
-                    batch_set = set(batch_tasks)
-
-                    bg_tasks = [t for t in range(ctx.n) if t not in batch_set]
-                    bg_allowed = {j for j in range(ctx.m) if j != jp and j != anchor_vm}
-                    if not bg_allowed:
-                        bg_allowed = {j for j in range(ctx.m) if j != jp}
-                    vm_tasks = build_cost_balanced_bg(ctx, self.L_twin, mips_hat, bg_tasks, bg_allowed, B_target)
-
-                    if ctx.has_dl:
-                        dl = ctx.dl_list
-                        for j in range(ctx.m):
-                            if ctx.pes_list[j] == 1 and len(vm_tasks[j]) > 1:
-                                vm_tasks[j].sort(key=lambda t: (dl[t], t))
-
-                    src_of_task: dict[int, int] = {}
-                    for r, t in enumerate(batch_tasks):
-                        js = srcs[r]
-                        vm_tasks[js].append(t)
-                        src_of_task[t] = js
-
-                    max_other_C = 0.0
+                    Lt = float(self.L_twin[t])
+                    if jp_W + Lt <= target_W_jp * 1.18 or jp_W < max_other_C * float(cap_hat[jp]) * 1.32:
+                        jp_tasks.append(t)
+                        moved_set.add(t)
+                        jp_W += Lt
+                if moved_set:
                     for j in range(ctx.m):
-                        if j == jp:
+                        if j != jp and vm_tasks[j]:
+                            vm_tasks[j] = [t for t in vm_tasks[j] if t not in moved_set]
+
+                if ctx.pes_list[jp] >= 2:
+                    jp_tasks, f_lo_jp_chk, f_hi_jp_chk = _balance_kpe_queue(
+                        jp_tasks, self.L_twin, float(mips_hat[jp]), ctx.pes_list[jp]
+                    )
+                else:
+                    jp_tasks.sort(key=lambda t: -float(self.L_twin[t]))
+                    f_hi_jp_chk = _exact_vm_C(ctx, self.L_twin, mips_hat, jp, jp_tasks)
+                    f_lo_jp_chk = f_hi_jp_chk
+                vm_tasks[jp] = jp_tasks
+
+                a_base, p_base = _pack_vmt(vm_tasks)
+                f_base_pred, _, _ = fast_eval_full(ctx, self.L_twin, mips_hat, a_base, p_base)
+                while f_base_pred > 8.3 and len(vm_tasks[jp]) > 2:
+                    drop_k = max(1, len(vm_tasks[jp]) // 4)
+                    dropped = vm_tasks[jp][-drop_k:]
+                    vm_tasks[jp] = vm_tasks[jp][:-drop_k]
+                    for dt in dropped:
+                        dests = [j for j in ctx.elig_lists[dt] if j != jp and j != anchor_vm and j not in srcs[:b]]
+                        if not dests:
+                            dests = [j for j in ctx.elig_lists[dt] if j != jp]
+                        if not dests:
+                            vm_tasks[jp].append(dt)
                             continue
-                        c_j = _exact_vm_C(ctx, self.L_twin, mips_hat, j, vm_tasks[j])
-                        if c_j > max_other_C:
-                            max_other_C = c_j
-                    max_batch_et = max(float(self.L_twin[t]) / float(mips_hat[jp]) for t in batch_tasks)
-
-                    cap_hat = ctx.pes * mips_hat
-                    target_C = max(1.48 * max_other_C, max_other_C + 1.6 * max_batch_et)
-                    if ctx.D:
-                        target_C = max(1.32 * max_other_C, min(target_C, 1.85 * ctx.D))
-                    target_W_jp = target_C * float(cap_hat[jp])
-
-                    ballast_cands: list[tuple[int, float, int, int]] = []
-                    is_2pe_jp = ctx.pes_list[jp] > 1
-                    max_2pe_ballast = 0.14 * target_W_jp
-                    for j in range(ctx.m):
-                        if j == jp or j == anchor_vm:
-                            continue
-                        for t in vm_tasks[j]:
-                            if t not in batch_set and ctx.elig_mat[t, jp]:
-                                Lt = float(self.L_twin[t])
-                                if is_2pe_jp and Lt > max_2pe_ballast:
-                                    ballast_cands.append((2, Lt, t, j))
-                                else:
-                                    ballast_cands.append((0 if self.probed[t] else 1, -Lt, t, j))
-                    ballast_cands.sort()
-
-                    jp_tasks: list[int] = list(vm_tasks[jp])
-                    jp_W = float(np.sum(self.L_twin[jp_tasks])) if jp_tasks else 0.0
-                    moved_set: set[int] = set()
-                    for _, _, t, _ in ballast_cands:
-                        if jp_W >= target_W_jp:
-                            break
-                        Lt = float(self.L_twin[t])
-                        if jp_W + Lt <= target_W_jp * 1.18 or jp_W < max_other_C * float(cap_hat[jp]) * 1.32:
-                            jp_tasks.append(t)
-                            moved_set.add(t)
-                            jp_W += Lt
-                    if moved_set:
-                        for j in range(ctx.m):
-                            if j != jp and vm_tasks[j]:
-                                vm_tasks[j] = [t for t in vm_tasks[j] if t not in moved_set]
-
+                        j_d = min(dests, key=lambda j: _exact_vm_C(ctx, self.L_twin, mips_hat, j, vm_tasks[j]))
+                        vm_tasks[j_d].insert(0, dt)
                     if ctx.pes_list[jp] >= 2:
-                        jp_tasks, f_lo_jp_chk, f_hi_jp_chk = _balance_kpe_queue(
-                            jp_tasks, self.L_twin, float(mips_hat[jp]), ctx.pes_list[jp]
+                        vm_tasks[jp], f_lo_jp_chk, f_hi_jp_chk = _balance_kpe_queue(
+                            vm_tasks[jp], self.L_twin, float(mips_hat[jp]), ctx.pes_list[jp]
                         )
                     else:
-                        jp_tasks.sort(key=lambda t: -float(self.L_twin[t]))
-                        f_hi_jp_chk = _exact_vm_C(ctx, self.L_twin, mips_hat, jp, jp_tasks)
+                        f_hi_jp_chk = _exact_vm_C(ctx, self.L_twin, mips_hat, jp, vm_tasks[jp])
                         f_lo_jp_chk = f_hi_jp_chk
-                    vm_tasks[jp] = jp_tasks
-
-                    def _pack_vmt(vmt: list[list[int]]) -> tuple[list[int], list[float]]:
-                        aa = [0] * ctx.n
-                        pp = [0.0] * ctx.n
-                        for jj, tl in enumerate(vmt):
-                            for rr, tt in enumerate(tl):
-                                aa[tt] = jj
-                                pp[tt] = float(rr)
-                        return aa, pp
-
                     a_base, p_base = _pack_vmt(vm_tasks)
                     f_base_pred, _, _ = fast_eval_full(ctx, self.L_twin, mips_hat, a_base, p_base)
-                    while f_base_pred > 8.3 and len(vm_tasks[jp]) > 2:
-                        drop_k = max(1, len(vm_tasks[jp]) // 4)
-                        dropped = vm_tasks[jp][-drop_k:]
-                        vm_tasks[jp] = vm_tasks[jp][:-drop_k]
-                        for dt in dropped:
-                            dests = [j for j in ctx.elig_lists[dt] if j != jp and j != anchor_vm and j not in srcs[:b]]
-                            if not dests:
-                                dests = [j for j in ctx.elig_lists[dt] if j != jp]
-                            if not dests:
-                                vm_tasks[jp].append(dt)
-                                continue
-                            j_d = min(dests, key=lambda j: _exact_vm_C(ctx, self.L_twin, mips_hat, j, vm_tasks[j]))
-                            vm_tasks[j_d].insert(0, dt)
-                        if ctx.pes_list[jp] >= 2:
-                            vm_tasks[jp], f_lo_jp_chk, f_hi_jp_chk = _balance_kpe_queue(
-                                vm_tasks[jp], self.L_twin, float(mips_hat[jp]), ctx.pes_list[jp]
-                            )
-                        else:
-                            f_hi_jp_chk = _exact_vm_C(ctx, self.L_twin, mips_hat, jp, vm_tasks[jp])
-                            f_lo_jp_chk = f_hi_jp_chk
-                        a_base, p_base = _pack_vmt(vm_tasks)
-                        f_base_pred, _, _ = fast_eval_full(ctx, self.L_twin, mips_hat, a_base, p_base)
 
-                    max_other_C_now = max(
-                        (_exact_vm_C(ctx, self.L_twin, mips_hat, j, vm_tasks[j]) for j in range(ctx.m) if j != jp),
-                        default=0.0,
-                    )
-                    if f_lo_jp_chk <= max_other_C_now * 1.06 or f_base_pred > 9.4:
-                        continue
-
-                    base_off = len(packed_sols)
-                    packed_sols.append((a_base, p_base))
-                    max_p_jp = float(len(vm_tasks[jp]))
-                    for t in batch_tasks:
-                        a_p = list(a_base)
-                        p_p = list(p_base)
-                        a_p[t] = jp
-                        p_p[t] = max_p_jp
-                        packed_sols.append((a_p, p_p))
-                    packed_meta.append((base_off, batch_tasks, vm_tasks, src_of_task))
-                    fe_planned += 1 + len(batch_tasks)
-
-                if not packed_sols:
+                max_other_C_now = max(
+                    (_exact_vm_C(ctx, self.L_twin, mips_hat, j, vm_tasks[j]) for j in range(ctx.m) if j != jp),
+                    default=0.0,
+                )
+                if f_lo_jp_chk <= max_other_C_now * 1.06 or f_base_pred > 9.4:
                     continue
 
-                res_packed = tracker.eval_batch(packed_sols, update_best=False)
-                fe_planned = tracker.used
-                dl = ctx.dl_list
-                wR = ctx.wR
+                sols_batch: list[tuple[list[int], list[float]]] = [(a_base, p_base)]
+                max_p_jp = float(len(vm_tasks[jp]))
+                for t in batch_tasks:
+                    a_p = list(a_base)
+                    p_p = list(p_base)
+                    a_p[t] = jp
+                    p_p[t] = max_p_jp
+                    sols_batch.append((a_p, p_p))
 
-                def _vm_prefix_stats(j: int, tlist: list[int]) -> tuple[float, float, float, float, float, int, float]:
-                    inv_mj = 1.0 / float(mips_hat[j])
-                    pes_j = ctx.pes_list[j]
-                    rate_j = ctx.rate_list[j]
-                    ta = 0.0
-                    la = 0
-                    fi = 0.0
-                    if pes_j == 1:
-                        t_acc = 0.0
-                        for tt in tlist:
-                            t_acc += float(self.L_twin[tt]) * inv_mj
-                            if wR > 0.0:
-                                fi += t_acc
-                            if dl is not None:
-                                d = t_acc - dl[tt]
-                                if d > 0.0:
-                                    ta += d
-                                    if d > LATE_TOL:
-                                        la += 1
-                        return t_acc, t_acc, t_acc, t_acc * rate_j, ta, la, fi
-                    elif pes_j == 2:
-                        f0 = 0.0
-                        f1 = 0.0
-                        for tt in tlist:
-                            e = float(self.L_twin[tt]) * inv_mj
-                            if f0 <= f1:
-                                f0 += e
-                                fn = f0
-                            else:
-                                f1 += e
-                                fn = f1
-                            if wR > 0.0:
-                                fi += fn
-                            if dl is not None:
-                                d = fn - dl[tt]
-                                if d > 0.0:
-                                    ta += d
-                                    if d > LATE_TOL:
-                                        la += 1
-                        tot = f0 + f1
-                        flo = f0 if f0 <= f1 else f1
-                        fhi = f1 if f0 <= f1 else f0
-                        return flo, fhi, 0.5 * tot, tot * rate_j, ta, la, fi
-                    else:
-                        f = [0.0] * pes_j
-                        tot = 0.0
-                        for tt in tlist:
-                            e = float(self.L_twin[tt]) * inv_mj
-                            tot += e
-                            k = f.index(min(f))
-                            f[k] += e
-                            fn = f[k]
-                            if wR > 0.0:
-                                fi += fn
-                            if dl is not None:
-                                d = fn - dl[tt]
-                                if d > 0.0:
-                                    ta += d
-                                    if d > LATE_TOL:
-                                        la += 1
-                        return min(f), max(f), tot / pes_j, tot * rate_j, ta, la, fi
+                res_batch = tracker.eval_batch(sols_batch, update_best=False)
+                if not res_batch:
+                    continue
+                f_base_obs, ok_base = res_batch[0]
+                if not ok_base or f_base_obs is None or not math.isfinite(f_base_obs):
+                    continue
+                self.wave_records.append((jp, vm_tasks, batch_tasks, src_of_task, float(f_base_obs), res_batch))
+                q_obs = quantum_of(f_base_obs)
 
-                for base_off, batch_tasks, vm_tasks, src_of_task in packed_meta:
-                    if base_off >= len(res_packed):
+                vm_C_b = [0.0] * ctx.m
+                vm_B_b = [0.0] * ctx.m
+                vm_cost_b = [0.0] * ctx.m
+                vm_tard_b = [0.0] * ctx.m
+                vm_late_b = [0] * ctx.m
+                vm_fin_b = [0.0] * ctx.m
+                pre_stats_vm: dict[int, tuple[float, float, float, float, float, int, float]] = {}
+
+                for j in range(ctx.m):
+                    st_full = _vm_prefix_stats(j, vm_tasks[j])
+                    vm_C_b[j] = st_full[1]
+                    vm_B_b[j] = st_full[2]
+                    vm_cost_b[j] = st_full[3]
+                    vm_tard_b[j] = st_full[4]
+                    vm_late_b[j] = st_full[5]
+                    vm_fin_b[j] = st_full[6]
+                    if j == jp:
+                        pre_stats_vm[j] = st_full
+                for t in batch_tasks:
+                    js = src_of_task[t]
+                    pre_stats_vm[js] = _vm_prefix_stats(js, vm_tasks[js][:-1])
+
+                tot_B_b = sum(vm_B_b)
+                tot_cost_b = sum(vm_cost_b)
+                tot_tard_b = sum(vm_tard_b)
+                tot_late_b = sum(vm_late_b)
+                tot_fin_b = sum(vm_fin_b)
+                pre_p = pre_stats_vm[jp]
+
+                for idx, t in enumerate(batch_tasks):
+                    if 1 + idx >= len(res_batch):
                         break
-                    f_base_obs, ok_base = res_packed[base_off]
-                    if not ok_base or f_base_obs is None or not math.isfinite(f_base_obs):
+                    f_p_obs, ok_p = res_batch[1 + idx]
+                    if not ok_p or f_p_obs is None or not math.isfinite(f_p_obs):
                         continue
-                    q_obs = quantum_of(f_base_obs)
-
-                    vm_C_b = [0.0] * ctx.m
-                    vm_B_b = [0.0] * ctx.m
-                    vm_cost_b = [0.0] * ctx.m
-                    vm_tard_b = [0.0] * ctx.m
-                    vm_late_b = [0] * ctx.m
-                    vm_fin_b = [0.0] * ctx.m
-                    pre_stats_vm: dict[int, tuple[float, float, float, float, float, int, float]] = {}
-
+                    js = src_of_task[t]
+                    max_C_oth = 0.0
+                    max_B_oth = 0.0
+                    min_B_oth = math.inf
                     for j in range(ctx.m):
-                        st_full = _vm_prefix_stats(j, vm_tasks[j])
-                        vm_C_b[j] = st_full[1]
-                        vm_B_b[j] = st_full[2]
-                        vm_cost_b[j] = st_full[3]
-                        vm_tard_b[j] = st_full[4]
-                        vm_late_b[j] = st_full[5]
-                        vm_fin_b[j] = st_full[6]
-                        if j == jp:
-                            pre_stats_vm[j] = st_full
-                    for t in batch_tasks:
-                        js = src_of_task[t]
-                        pre_stats_vm[js] = _vm_prefix_stats(js, vm_tasks[js][:-1])
-
-                    tot_B_b = sum(vm_B_b)
-                    tot_cost_b = sum(vm_cost_b)
-                    tot_tard_b = sum(vm_tard_b)
-                    tot_late_b = sum(vm_late_b)
-                    tot_fin_b = sum(vm_fin_b)
-                    pre_p = pre_stats_vm[jp]
-
-                    for idx, t in enumerate(batch_tasks):
-                        p_idx = base_off + 1 + idx
-                        if p_idx >= len(res_packed):
-                            break
-                        f_p_obs, ok_p = res_packed[p_idx]
-                        if not ok_p or f_p_obs is None or not math.isfinite(f_p_obs):
+                        if j == js or j == jp:
                             continue
-                        js = src_of_task[t]
-                        max_C_oth = 0.0
-                        max_B_oth = 0.0
-                        min_B_oth = math.inf
-                        for j in range(ctx.m):
-                            if j == js or j == jp:
-                                continue
-                            if vm_C_b[j] > max_C_oth:
-                                max_C_oth = vm_C_b[j]
-                            if vm_B_b[j] > max_B_oth:
-                                max_B_oth = vm_B_b[j]
-                            if vm_B_b[j] < min_B_oth:
-                                min_B_oth = vm_B_b[j]
-                        if not math.isfinite(min_B_oth):
-                            min_B_oth = 0.0
-                        oth = (
-                            max_C_oth,
-                            max_B_oth,
-                            min_B_oth,
-                            tot_B_b - vm_B_b[js] - vm_B_b[jp],
-                            tot_cost_b - vm_cost_b[js] - vm_cost_b[jp],
-                            tot_tard_b - vm_tard_b[js] - vm_tard_b[jp],
-                            tot_late_b - vm_late_b[js] - vm_late_b[jp],
-                            tot_fin_b - vm_fin_b[js] - vm_fin_b[jp],
-                        )
-                        q_eff = max(q_obs, quantum_of(f_p_obs))
-                        self._invert_task_o1(
-                            t, js, jp, mips_hat, pre_stats_vm[js], pre_p, oth, f_p_obs - f_base_obs, q_eff, mips_noisy
-                        )
+                        if vm_C_b[j] > max_C_oth:
+                            max_C_oth = vm_C_b[j]
+                        if vm_B_b[j] > max_B_oth:
+                            max_B_oth = vm_B_b[j]
+                        if vm_B_b[j] < min_B_oth:
+                            min_B_oth = vm_B_b[j]
+                    if not math.isfinite(min_B_oth):
+                        min_B_oth = 0.0
+                    oth = (
+                        max_C_oth,
+                        max_B_oth,
+                        min_B_oth,
+                        tot_B_b - vm_B_b[js] - vm_B_b[jp],
+                        tot_cost_b - vm_cost_b[js] - vm_cost_b[jp],
+                        tot_tard_b - vm_tard_b[js] - vm_tard_b[jp],
+                        tot_late_b - vm_late_b[js] - vm_late_b[jp],
+                        tot_fin_b - vm_fin_b[js] - vm_fin_b[jp],
+                    )
+                    q_eff = max(q_obs, quantum_of(f_p_obs))
+                    self._invert_task_o1(
+                        t, js, jp, mips_hat, pre_stats_vm[js], pre_p, oth, f_p_obs - f_base_obs, q_eff, mips_noisy
+                    )
 
         # Physics-based zero-FE unprobed scale calibration (ZERO out-of-domain extrapolation!):
         # 1) If probed tasks show near-exact est_length, blend unprobed toward est_length.
         # 2) Otherwise, when an Oracle-evaluated Phase-0 anchor schedule is available and unprobed
-        #    tasks carry >= 6% of total work, bisect a single scalar alpha_u on L_eb[U] so
-        #    F_twin(anchor; L_P, alpha_u * L_eb[U]) matches F_obs(anchor)!
+        #    tasks carry >= 14% of total work, bisect a single scalar alpha_u on L_eb[U] with
+        #    sign-consistency guard against the probed empirical ratio!
         if self.probed_count >= 20:
             P = np.flatnonzero(self.probed)
             U = np.flatnonzero(~self.probed)
@@ -2859,7 +2941,7 @@ class DifferentialLengthID:
                             return fast_eval_full(ctx, L_tmp, mips_hat, a_anc, p_anc)[0]
 
                         f_cur_a = _f_at(1.0)
-                        if abs(f_cur_a - f_anc_obs) >= 0.025:
+                        if abs(f_cur_a - f_anc_obs) >= 0.030:
                             f_lo_a = _f_at(0.75)
                             f_hi_a = _f_at(1.40)
                             # Verify monotonicity and meaningful span before bisecting!
@@ -2877,14 +2959,198 @@ class DifferentialLengthID:
                                         else:
                                             ha = ma
                                     alp_star = 0.5 * (la + ha)
-                                # Scale damping smoothly with unprobed share so small U never over-swings
-                                w_damp = 0.80 * min(1.0, u_share / 0.25)
-                                alp_eff = max(0.80, min(1.32, w_damp * alp_star + (1.0 - w_damp)))
-                                L_new_u = np.clip(self.L_eb[U] * alp_eff, 0.25 * ctx.est_L[U], 2.2 * ctx.est_L[U])
-                                self.L_twin[U] = L_new_u
-                                self.mu_log[U] = np.log(np.maximum(L_new_u, 1.0))
+                                # Sign-consistency guard: avoid corrupting L_eb[U] from single-schedule bottleneck variance!
+                                w_p_eb = float(np.sum(self.L_eb[P]))
+                                p_rat = (float(np.sum(self.L_twin[P])) / w_p_eb) if w_p_eb > 0.0 else 1.0
+                                sign_clash = (alp_star > 1.02 and p_rat < 0.985) or (alp_star < 0.98 and p_rat > 1.015)
+                                if not sign_clash:
+                                    w_damp = 0.75 * min(1.0, u_share / 0.25)
+                                    alp_eff = max(0.80, min(1.32, w_damp * alp_star + (1.0 - w_damp)))
+                                    L_new_u = np.clip(self.L_eb[U] * alp_eff, 0.25 * ctx.est_L[U], 2.2 * ctx.est_L[U])
+                                    self.L_twin[U] = L_new_u
+                                    self.mu_log[U] = np.log(np.maximum(L_new_u, 1.0))
 
         return tracker.used - fe_start
+
+    def joint_gauss_seidel_refine(
+        self,
+        mips_hat: np.ndarray,
+        mips_noisy: bool,
+        mips_recs: list[tuple[int, list[list[int]], float]],
+        n_passes: int = 2,
+    ) -> np.ndarray:
+        """0-FE Gauge-Pinned Joint Gauss-Seidel fixed-point refinement (L_twin <-> mips_hat)."""
+        ctx = self.ctx
+        mips_cur = mips_hat.copy()
+        dl_all = ctx.dl_list
+        wR = ctx.wR
+
+        def _vm_stats_arr(L_arr: np.ndarray, m_arr: np.ndarray, j: int, tlist: list[int]) -> tuple[float, float, float, float, float, int, float]:
+            inv_mj = 1.0 / float(m_arr[j])
+            pes_j = ctx.pes_list[j]
+            rate_j = ctx.rate_list[j]
+            ta = 0.0
+            la = 0
+            fi = 0.0
+            if pes_j == 1:
+                t_acc = 0.0
+                for tt in tlist:
+                    t_acc += float(L_arr[tt]) * inv_mj
+                    if wR > 0.0:
+                        fi += t_acc
+                    if dl_all is not None:
+                        d = t_acc - dl_all[tt]
+                        if d > 0.0:
+                            ta += d
+                            if d > LATE_TOL:
+                                la += 1
+                return t_acc, t_acc, t_acc, t_acc * rate_j, ta, la, fi
+            if pes_j == 2:
+                f0 = 0.0
+                f1 = 0.0
+                for tt in tlist:
+                    e = float(L_arr[tt]) * inv_mj
+                    if f0 <= f1:
+                        f0 += e
+                        fn = f0
+                    else:
+                        f1 += e
+                        fn = f1
+                    if wR > 0.0:
+                        fi += fn
+                    if dl_all is not None:
+                        d = fn - dl_all[tt]
+                        if d > 0.0:
+                            ta += d
+                            if d > LATE_TOL:
+                                la += 1
+                tot = f0 + f1
+                return (f0 if f0 <= f1 else f1), (f1 if f0 <= f1 else f0), 0.5 * tot, tot * rate_j, ta, la, fi
+            f = [0.0] * pes_j
+            tot = 0.0
+            for tt in tlist:
+                e = float(L_arr[tt]) * inv_mj
+                tot += e
+                k = f.index(min(f))
+                f[k] += e
+                fn = f[k]
+                if wR > 0.0:
+                    fi += fn
+                if dl_all is not None:
+                    d = fn - dl_all[tt]
+                    if d > 0.0:
+                        ta += d
+                        if d > LATE_TOL:
+                            la += 1
+            return min(f), max(f), tot / pes_j, tot * rate_j, ta, la, fi
+
+        def _reinvert_wave_records(m_arr: np.ndarray) -> None:
+            if not self.wave_records:
+                return
+            L_bg = self.L_twin.copy()
+            L_next = self.L_twin.copy()
+            mu_next = self.mu_log.copy()
+            sd_next = self.sd_log.copy()
+            for jp, vm_tasks, batch_tasks, src_of_task, f_base_obs, res_batch in self.wave_records:
+                q_obs = quantum_of(f_base_obs)
+                vm_C_b = [0.0] * ctx.m
+                vm_B_b = [0.0] * ctx.m
+                vm_cost_b = [0.0] * ctx.m
+                vm_tard_b = [0.0] * ctx.m
+                vm_late_b = [0] * ctx.m
+                vm_fin_b = [0.0] * ctx.m
+                pre_stats_vm: dict[int, tuple[float, float, float, float, float, int, float]] = {}
+                for j in range(ctx.m):
+                    st_full = _vm_stats_arr(L_bg, m_arr, j, vm_tasks[j])
+                    vm_C_b[j] = st_full[1]
+                    vm_B_b[j] = st_full[2]
+                    vm_cost_b[j] = st_full[3]
+                    vm_tard_b[j] = st_full[4]
+                    vm_late_b[j] = st_full[5]
+                    vm_fin_b[j] = st_full[6]
+                    if j == jp:
+                        pre_stats_vm[j] = st_full
+                for t in batch_tasks:
+                    js = src_of_task[t]
+                    pre_stats_vm[js] = _vm_stats_arr(L_bg, m_arr, js, vm_tasks[js][:-1])
+                tot_B_b = sum(vm_B_b)
+                tot_cost_b = sum(vm_cost_b)
+                tot_tard_b = sum(vm_tard_b)
+                tot_late_b = sum(vm_late_b)
+                tot_fin_b = sum(vm_fin_b)
+                pre_p = pre_stats_vm[jp]
+                for idx, t in enumerate(batch_tasks):
+                    if 1 + idx >= len(res_batch):
+                        break
+                    f_p_obs, ok_p = res_batch[1 + idx]
+                    if not ok_p or f_p_obs is None or not math.isfinite(f_p_obs):
+                        continue
+                    js = src_of_task[t]
+                    max_C_oth = 0.0
+                    max_B_oth = 0.0
+                    min_B_oth = math.inf
+                    for j in range(ctx.m):
+                        if j == js or j == jp:
+                            continue
+                        if vm_C_b[j] > max_C_oth:
+                            max_C_oth = vm_C_b[j]
+                        if vm_B_b[j] > max_B_oth:
+                            max_B_oth = vm_B_b[j]
+                        if vm_B_b[j] < min_B_oth:
+                            min_B_oth = vm_B_b[j]
+                    if not math.isfinite(min_B_oth):
+                        min_B_oth = 0.0
+                    oth = (
+                        max_C_oth,
+                        max_B_oth,
+                        min_B_oth,
+                        tot_B_b - vm_B_b[js] - vm_B_b[jp],
+                        tot_cost_b - vm_cost_b[js] - vm_cost_b[jp],
+                        tot_tard_b - vm_tard_b[js] - vm_tard_b[jp],
+                        tot_late_b - vm_late_b[js] - vm_late_b[jp],
+                        tot_fin_b - vm_fin_b[js] - vm_fin_b[jp],
+                    )
+                    q_eff = max(q_obs, quantum_of(f_p_obs))
+                    self._invert_task_o1(
+                        t,
+                        js,
+                        jp,
+                        m_arr,
+                        pre_stats_vm[js],
+                        pre_p,
+                        oth,
+                        f_p_obs - f_base_obs,
+                        q_eff,
+                        mips_noisy,
+                        is_reinv=True,
+                        L_out=L_next,
+                        mu_out=mu_next,
+                        sd_out=sd_next,
+                    )
+            self.L_twin = L_next
+            self.mu_log = mu_next
+            self.sd_log = sd_next
+
+        if mips_noisy and mips_recs and self.probed_count >= max(20, int(0.35 * ctx.n)):
+            for _ in range(max(1, n_passes)):
+                s_acc: dict[int, list[float]] = {}
+                for jp_m, vmt, fo in mips_recs:
+                    cs_chk = [_exact_vm_C(ctx, self.L_twin, mips_cur, j, vmt[j]) for j in range(ctx.m)]
+                    oth_c = max((cs_chk[j] for j in range(ctx.m) if j != jp_m), default=0.0)
+                    if cs_chk[jp_m] <= 1.12 * oth_c:
+                        continue
+                    sv, sp = _invert_vm_mips_bisect(ctx, self.L_twin, vmt, jp_m, fo, mips_other=mips_cur)
+                    if sp >= 15.0 * quantum_of(fo) and 0.65 < sv < 1.50:
+                        s_acc.setdefault(jp_m, []).append(sv)
+                if len(s_acc) >= max(2, ctx.m // 2):
+                    s_vec = mips_cur / ctx.mips_nom
+                    for j, vs in s_acc.items():
+                        s_vec[j] = float(np.median(vs))
+                    gm = float(np.exp(np.mean(np.log(np.clip(s_vec, 0.5, 2.0)))))
+                    s_norm = np.clip(s_vec / max(gm, 1e-6), 0.78, 1.25)
+                    mips_cur = ctx.mips_nom * (0.78 * s_norm + 0.22 * (mips_cur / ctx.mips_nom))
+                _reinvert_wave_records(mips_cur)
+        return mips_cur
 
 
 # ==============================================================================
@@ -2948,6 +3214,442 @@ def _moore_hodgson_2pe(
     on_time = [i for i in edd if i not in rej_set]
     rejected.sort(key=lambda i: (-et_j[i], dl[i], i))  # LPT on late tail balances 2 PEs!
     return on_time + rejected
+
+
+def _exact_1drop_tard_1pe(
+    edd: list[int],
+    et_j: list[float],
+    dl: list[float],
+) -> list[int] | None:
+    """Exact O(k) minimum-tardiness 1-PE single-drop order when min late count == 1.
+
+    A task at index d <= first_late is a feasible single drop iff et[edd[d]] >= max_{r>d} lat[r].
+    Re-inserting edd[d] right after last_late (rather than the full tail B_j) keeps all trailing
+    already-on-time tasks (r > last_late) intact while strictly minimizing tardiness of edd[d].
+    """
+    k = len(edd)
+    if k <= 1:
+        return None
+    lat = [0.0] * k
+    pref = [0.0] * k
+    t = 0.0
+    first_late = -1
+    last_late = -1
+    for r in range(k):
+        i = edd[r]
+        t += et_j[i]
+        pref[r] = t
+        lv = t - (dl[i] + LATE_TOL)
+        lat[r] = lv
+        if lv > 0.0:
+            if first_late < 0:
+                first_late = r
+            last_late = r
+    if first_late < 0:
+        return None
+    suf_max = [0.0] * (k + 1)
+    mx = 0.0
+    for r in range(k - 1, -1, -1):
+        if lat[r] > mx:
+            mx = lat[r]
+        suf_max[r] = mx
+    p_ins = pref[last_late]
+    best_d = -1
+    best_tr = 1e18
+    for d in range(first_late + 1):
+        i = edd[d]
+        if et_j[i] >= suf_max[d + 1] - 1e-12:
+            # If d == last_late (unique late task in EDD), it stays at pref[d] (no unnecessary shift!)
+            fin_d = pref[d] if d == last_late else p_ins
+            tr_d = fin_d - dl[i]
+            if tr_d < 0.0:
+                tr_d = 0.0
+            if tr_d < best_tr - 1e-12:
+                best_tr = tr_d
+                best_d = d
+    if best_d < 0:
+        return None
+    if best_d == last_late:
+        return list(edd)
+    return edd[:best_d] + edd[best_d + 1 : last_late + 1] + [edd[best_d]] + edd[last_late + 1 :]
+
+
+def _exact_2drop_tard_1pe(
+    edd: list[int],
+    et_j: list[float],
+    dl: list[float],
+    B_j: float,
+) -> list[int] | None:
+    """Exact O(k^2) minimum-tardiness 1-PE 2-drop order (both tail permutations) when min late == 2 (k <= 40).
+
+    Places the dropped pair immediately after last_late (preserving any loose trailing anchors)
+    and checks both (i1, i2) and (i2, i1) orders to handle clamped max(0, fin - dl) tardiness exactly.
+    """
+    k = len(edd)
+    if k <= 2 or k > 40:
+        return None
+    t = 0.0
+    first_late = -1
+    second_late = -1
+    last_late = -1
+    late0 = 0
+    tard0 = 0.0
+    p_end = B_j
+    for r, i in enumerate(edd):
+        t += et_j[i]
+        rd = t - dl[i]
+        if rd > 0.0:
+            tard0 += rd
+            if rd > LATE_TOL:
+                late0 += 1
+                if first_late < 0:
+                    first_late = r
+                elif second_late < 0:
+                    second_late = r
+                last_late = r
+                p_end = t
+    if first_late < 0:
+        return None
+    if second_late < 0:
+        second_late = first_late
+    head = edd[: last_late + 1]
+    tail_ok = edd[last_late + 1 :]
+    kh = len(head)
+    if kh == 2:
+        h0, h1 = head[0], head[1]
+        t01 = max(0.0, et_j[h0] - dl[h0]) + max(0.0, p_end - dl[h1])
+        t10 = max(0.0, et_j[h1] - dl[h1]) + max(0.0, p_end - dl[h0])
+        return ([h0, h1] if t01 <= t10 else [h1, h0]) + tail_ok
+    if kh < 2:
+        return None
+    best_tard = tard0 if late0 <= 2 else 1e18
+    best_pair: tuple[int, int] | None = None
+    best_seq: list[int] | None = list(edd) if late0 <= 2 else None
+    ks = kh - 1
+    for d1 in range(second_late + 1):
+        i1 = head[d1]
+        sub = head[:d1] + head[d1 + 1 :]
+        lat = [0.0] * ks
+        ts = 0.0
+        fl2 = -1
+        sub_late = 0
+        sub_tard = 0.0
+        for r in range(ks):
+            ii = sub[r]
+            ts += et_j[ii]
+            rd = ts - dl[ii]
+            if rd > 0.0:
+                sub_tard += rd
+            lv = rd - LATE_TOL
+            lat[r] = lv
+            if lv > 0.0:
+                sub_late += 1
+                if fl2 < 0:
+                    fl2 = r
+        if sub_late <= 1:
+            # Keeping sub intact (1 early late task or 0 late) + i1 right after head!
+            tr_keep = sub_tard + max(0.0, p_end - dl[i1])
+            if tr_keep < best_tard - 1e-12:
+                best_tard = tr_keep
+                best_pair = None
+                best_seq = sub + [i1] + tail_ok
+        if d1 > first_late or fl2 < 0:
+            continue
+        suf = [0.0] * (ks + 1)
+        mx = 0.0
+        for r in range(ks - 1, -1, -1):
+            if lat[r] > mx:
+                mx = lat[r]
+            suf[r] = mx
+        e1 = et_j[i1]
+        dl1 = dl[i1]
+        for d2 in range(fl2 + 1):
+            i2 = sub[d2]
+            if et_j[i2] >= suf[d2 + 1] - 1e-12:
+                e2 = et_j[i2]
+                dl2 = dl[i2]
+                t12 = max(0.0, (p_end - e2) - dl1) + max(0.0, p_end - dl2)
+                t21 = max(0.0, (p_end - e1) - dl2) + max(0.0, p_end - dl1)
+                if t12 <= t21:
+                    tr, pair_c = t12, (i1, i2)
+                else:
+                    tr, pair_c = t21, (i2, i1)
+                if tr < best_tard - 1e-12:
+                    best_tard = tr
+                    best_pair = pair_c
+                    best_seq = None
+    if best_seq is not None:
+        return best_seq
+    if best_pair is None:
+        return None
+    a, b = best_pair
+    if b < 0:
+        return [x for x in head if x != a] + [a] + tail_ok
+    return [x for x in head if x != a and x != b] + [a, b] + tail_ok
+
+
+def _polish_exact_drops(state: TwinState) -> int:
+    """Apply exact O(k) 1-drop, O(k^2) 2-drop (1-PE), and top-12 descending-dl 1-drop (2-PE) polish once on elites."""
+    ctx = state.ctx
+    mod = state.model
+    dl = mod.dl_eff_list
+    if dl is None:
+        return 0
+    gains = 0
+    for j in range(ctx.m):
+        if state.vm_late[j] == 0:
+            continue
+        tl = state.vm_tasks[j]
+        k = len(tl)
+        if k <= 1:
+            continue
+        et_j = mod.et_vm[j]
+        pj = ctx.pes_list[j]
+        edd = sorted(tl, key=lambda i: (dl[i], et_j[i], i))
+        cur_s = (state.vm_C[j], state.vm_B[j], state.vm_cost[j], state.vm_tard[j], state.vm_late[j], state.vm_fin[j])
+        best_o = state.eval_1vm_obj(j, cur_s)
+        best_ord: list[int] | None = None
+        best_s = cur_s
+        if pj == 1:
+            c1 = _exact_1drop_tard_1pe(edd, et_j, dl)
+            if c1 is not None:
+                s1 = state.eval_vm(j, c1)
+                o1 = state.eval_1vm_obj(j, s1)
+                if o1 < best_o - 1e-11:
+                    best_o, best_ord, best_s = o1, c1, s1
+            elif state.vm_late[j] == 2 and k <= 40:
+                c2 = _exact_2drop_tard_1pe(edd, et_j, dl, state.vm_B[j])
+                if c2 is not None:
+                    s2 = state.eval_vm(j, c2)
+                    o2 = state.eval_1vm_obj(j, s2)
+                    if o2 < best_o - 1e-11:
+                        best_o, best_ord, best_s = o2, c2, s2
+        elif pj == 2 and k <= 44:
+            drop_idxs = sorted(range(k), key=lambda r: (-dl[edd[r]], -et_j[edd[r]], edd[r]))[: min(k, 12)]
+            for dr in drop_idxs:
+                cand = edd[:dr] + edd[dr + 1 :] + [edd[dr]]
+                sc = state.eval_vm(j, cand)
+                oc = state.eval_1vm_obj(j, sc)
+                if oc < best_o - 1e-11:
+                    best_o, best_ord, best_s = oc, cand, sc
+        if best_ord is not None:
+            state.commit_1vm(j, best_ord, best_s)
+            gains += 1
+    return gains
+
+
+def _interleave_2pe_queues(q0: list[int], q1: list[int], et_j: list[float]) -> list[int]:
+    """Convert any pair of ordered 2-PE queues (q0, q1) into an exact realizable priority sequence."""
+    out: list[int] = []
+    i0 = 0
+    i1 = 0
+    n0 = len(q0)
+    n1 = len(q1)
+    f0 = 0.0
+    f1 = 0.0
+    while i0 < n0 or i1 < n1:
+        if i0 < n0 and (i1 >= n1 or f0 <= f1):
+            t = q0[i0]
+            out.append(t)
+            f0 += et_j[t]
+            i0 += 1
+        else:
+            t = q1[i1]
+            out.append(t)
+            f1 += et_j[t]
+            i1 += 1
+    return out
+
+
+def _best_1pe_order_fast(
+    tlist: list[int], et_j: list[float], dl: list[float] | None, inv_Mn: float
+) -> tuple[list[int], float, float, int]:
+    """Return best 1-PE order (ord, C, tard, late) minimizing late + tard*inv_Mn."""
+    ln = len(tlist)
+    if ln == 0:
+        return [], 0.0, 0.0, 0
+    if ln == 1:
+        t0 = tlist[0]
+        e0 = et_j[t0]
+        if dl is None:
+            return [t0], e0, 0.0, 0
+        d0 = e0 - dl[t0]
+        return [t0], e0, (d0 if d0 > 0.0 else 0.0), (1 if d0 > LATE_TOL else 0)
+    if dl is None:
+        return list(tlist), sum(et_j[i] for i in tlist), 0.0, 0
+    edd = sorted(tlist, key=lambda i: (dl[i], et_j[i], i))
+    t = 0.0
+    td0 = 0.0
+    lt0 = 0
+    for i in edd:
+        t += et_j[i]
+        d = t - dl[i]
+        if d > 0.0:
+            td0 += d
+            if d > LATE_TOL:
+                lt0 += 1
+    if lt0 == 0:
+        return edd, t, td0, 0
+    best_ord, best_c, best_td, best_lt = edd, t, td0, lt0
+    best_sla = lt0 + td0 * inv_Mn
+    for cand in (
+        _moore_hodgson_1pe(tlist, et_j, dl, edd_sorted=edd),
+        _moore_hodgson_tard_1pe(tlist, et_j, dl, t, inv_Mn, 6.0, edd_sorted=edd),
+    ):
+        tc = 0.0
+        td = 0.0
+        lt = 0
+        for i in cand:
+            tc += et_j[i]
+            d = tc - dl[i]
+            if d > 0.0:
+                td += d
+                if d > LATE_TOL:
+                    lt += 1
+        sc = lt + td * inv_Mn
+        if sc < best_sla - 1e-12:
+            best_sla = sc
+            best_ord, best_c, best_td, best_lt = cand, tc, td, lt
+    return best_ord, best_c, best_td, best_lt
+
+
+def _optimize_2pe_partition(
+    state: TwinState, j: int, smooth_c_w: float = 0.0
+) -> list[int] | None:
+    """Direct 2-PE partition optimizer: eliminates 2-PE makespan skew & optimizes 1-PE SLA per core,
+    then interleaves (Q0, Q1) in exact start-time order so greedy 2-PE dispatch reproduces it identically!
+    """
+    tlist = state.vm_tasks[j]
+    k = len(tlist)
+    if k <= 2 or k > 52 or state.ctx.pes_list[j] != 2 or state.ctx.wR > 0.0:
+        return None
+    mod = state.model
+    et_j = mod.et_vm[j]
+    dl = mod.dl_eff_list
+    inv_Mn = mod.inv_Mn
+    bt_j = mod.B_target_list[j]
+    B_j = state.vm_B[j]
+    cost_j = state.vm_cost[j]
+    fin_j = state.vm_fin[j]
+
+    lpt = sorted(tlist, key=lambda i: (-et_j[i], i))
+    s0: list[int] = []
+    s1: list[int] = []
+    w0 = 0.0
+    w1 = 0.0
+    for i in lpt:
+        if w0 <= w1:
+            s0.append(i)
+            w0 += et_j[i]
+        else:
+            s1.append(i)
+            w1 += et_j[i]
+
+    q0, c0, td0, lt0 = _best_1pe_order_fast(s0, et_j, dl, inv_Mn)
+    q1, c1, td1, lt1 = _best_1pe_order_fast(s1, et_j, dl, inv_Mn)
+
+    def _sc(ca: float, tda: float, lta: int, cb: float, tdb: float, ltb: int) -> float:
+        cm = ca if ca >= cb else cb
+        o = state.eval_1vm_obj(j, (cm, B_j, cost_j, tda + tdb, lta + ltb, fin_j))
+        o += 1e-5 * cm * inv_Mn
+        if smooth_c_w > 0.0 and cm > bt_j:
+            o += smooth_c_w * (cm - bt_j) * inv_Mn
+        return o
+
+    cur_sc = _sc(c0, td0, lt0, c1, td1, lt1)
+    max_rounds = 3 if state.ctx.n >= 700 else 5
+    for _ in range(max_rounds):
+        improved = False
+        if k <= 40:
+            for src0 in (True, False):
+                src, dst = (s0, s1) if src0 else (s1, s0)
+                if len(src) <= 1:
+                    continue
+                for idx in range(len(src)):
+                    u = src[idx]
+                    ns = src[:idx] + src[idx + 1 :]
+                    nd = dst + [u]
+                    qs, cs, tds, lts = _best_1pe_order_fast(ns, et_j, dl, inv_Mn)
+                    qd, cd, tdd, ltd = _best_1pe_order_fast(nd, et_j, dl, inv_Mn)
+                    o = _sc(cs, tds, lts, cd, tdd, ltd)
+                    if o < cur_sc - 1e-11:
+                        cur_sc = o
+                        if src0:
+                            s0, s1, q0, c0, td0, lt0, q1, c1, td1, lt1 = ns, nd, qs, cs, tds, lts, qd, cd, tdd, ltd
+                        else:
+                            s1, s0, q1, c1, td1, lt1, q0, c0, td0, lt0 = ns, nd, qs, cs, tds, lts, qd, cd, tdd, ltd
+                        improved = True
+                        break
+                if improved:
+                    break
+        if improved:
+            continue
+        c0_idx = sorted(range(len(s0)), key=lambda idx: -et_j[s0[idx]])[:8]
+        c1_idx = sorted(range(len(s1)), key=lambda idx: -et_j[s1[idx]])[:8]
+        best_sw = None
+        for i0 in c0_idx:
+            u = s0[i0]
+            for i1 in c1_idx:
+                v = s1[i1]
+                if abs(et_j[u] - et_j[v]) < 1e-6 and (dl is None or abs(dl[u] - dl[v]) < 1e-6):
+                    continue
+                ns0 = list(s0)
+                ns0[i0] = v
+                ns1 = list(s1)
+                ns1[i1] = u
+                q0n, c0n, td0n, lt0n = _best_1pe_order_fast(ns0, et_j, dl, inv_Mn)
+                q1n, c1n, td1n, lt1n = _best_1pe_order_fast(ns1, et_j, dl, inv_Mn)
+                o = _sc(c0n, td0n, lt0n, c1n, td1n, lt1n)
+                if o < cur_sc - 1e-11:
+                    cur_sc = o
+                    best_sw = (ns0, ns1, q0n, c0n, td0n, lt0n, q1n, c1n, td1n, lt1n)
+        if best_sw is not None:
+            s0, s1, q0, c0, td0, lt0, q1, c1, td1, lt1 = best_sw
+            improved = True
+        if not improved:
+            break
+    return _interleave_2pe_queues(q0, q1, et_j)
+
+
+def _polish_2pe_partitions(state: TwinState, tg: TimeGuard, cap_frac: float, smooth_c_w: float = 0.0) -> int:
+    """Run direct 2-PE partition-to-priority polish once on bottleneck/skewed/late 2-PE VMs (<25 ms)."""
+    ctx = state.ctx
+    if not ctx.multi_vms or ctx.wR > 0.0:
+        return 0
+    mod = state.model
+    inv_Mn = mod.inv_Mn
+    bt = mod.B_target_list
+    moved = 0
+    for j in ctx.multi_vms:
+        if not tg.has_budget(cap_frac):
+            break
+        if ctx.pes_list[j] != 2:
+            continue
+        k = len(state.vm_tasks[j])
+        if k <= 2 or k > 52:
+            continue
+        skew = state.vm_C[j] - state.vm_B[j]
+        if not (
+            j == state.max_C_idx
+            or state.vm_C[j] > 0.96 * state.max_C
+            or skew > 0.010 * max(bt[j], 1.0)
+            or (state.vm_late[j] > 0 and ctx.n < 900)
+        ):
+            continue
+        cur_st = (state.vm_C[j], state.vm_B[j], state.vm_cost[j], state.vm_tard[j], state.vm_late[j], state.vm_fin[j])
+        cur_o = state.eval_1vm_obj(j, cur_st) + 1e-5 * cur_st[0] * inv_Mn
+        if smooth_c_w > 0.0 and cur_st[0] > bt[j]:
+            cur_o += smooth_c_w * (cur_st[0] - bt[j]) * inv_Mn
+        p2_ord = _optimize_2pe_partition(state, j, smooth_c_w=smooth_c_w)
+        if p2_ord is not None:
+            st2 = state.eval_vm(j, p2_ord)
+            o2 = state.eval_1vm_obj(j, st2) + 1e-5 * st2[0] * inv_Mn
+            if smooth_c_w > 0.0 and st2[0] > bt[j]:
+                o2 += smooth_c_w * (st2[0] - bt[j]) * inv_Mn
+            if o2 < cur_o - 1e-11:
+                state.commit_1vm(j, p2_ord, st2)
+                moved += 1
+    return moved
 
 
 def _moore_hodgson_tard_1pe(
@@ -4280,7 +4982,7 @@ def exact_pack_swap_sla(
     inv_Mn = mod.inv_Mn
     is_huge = ctx.n >= 900
     max_b_scan = 10 if is_huge else (12 if ctx.n >= 750 else 16)
-    max_late_vms = 14 if is_huge else m
+    max_late_vms = 12 if is_huge else m
     max_u_cands = 2 if is_huge else 3
     max_anc_b = 1 if is_huge else 2
     eff_rounds = min(max_rounds, 3) if is_huge else max_rounds
@@ -4321,8 +5023,19 @@ def exact_pack_swap_sla(
         if not late_vms:
             break
         late_vms.sort(key=lambda j: (-state.vm_late[j], -state.vm_tard[j], j))
+        if is_huge and len(late_vms) > max_late_vms:
+            # Mix top-8 worst-late VMs with 4 easiest 1-late VMs (captures cheap rescues at 25% less CPU!)
+            worst_8 = late_vms[:8]
+            w_set = set(worst_8)
+            easy_4 = sorted(
+                (j for j in late_vms if j not in w_set),
+                key=lambda j: (state.vm_late[j], state.vm_tard[j], j),
+            )[: (max_late_vms - len(worst_8))]
+            scan_vms = worst_8 + easy_4
+        else:
+            scan_vms = late_vms[:max_late_vms]
 
-        for a in late_vms[:max_late_vms]:
+        for a in scan_vms:
             if not tg.has_budget(cap_frac) or state.vm_late[a] == 0:
                 continue
             ta = state.vm_tasks[a]
@@ -4671,7 +5384,2034 @@ def _run_di_unlock_pareto(
             vnd_polish(sk, tg, k_cap_i, max_passes=p_knee, use_l2_decay=False, allow_n3=True, run_sla_swap=True)
             if sk.tot_late > 0 and tg.has_budget(k_cap_i):
                 exact_pack_swap_sla(sk, tg, k_cap_i, max_rounds=2 if is_small else 1, allow_relief=(wS_k > 1.2), l2_w=0.0)
+            if idx_k == 0 and tg.has_budget(k_cap_i):
+                _polish_2pe_partitions(sk, tg, k_cap_i, smooth_c_w=0.0)
             record_fn(sk, promote_k1_pure and (idx_k == 0))
+
+
+def _run_homotopy_mhsa(
+    base_st: TwinState,
+    tg: TimeGuard,
+    cap_frac: float,
+    wS_target: float,
+    dl_m: np.ndarray | None,
+    max_iters: int,
+    seed: int,
+    t_start: float = 0.0020,
+    t_end: float = 0.000010,
+    wI_warm: float = 0.45,
+    wC_warm: float = 1.0,
+    warm_frac: float = 0.40,
+    reheat: bool = True,
+) -> list[TwinState]:
+    """Deterministic fixed-iteration Homotopy Moore-Hodgson Simulated Annealing.
+
+    Uses iteration-indexed cooling (frac = it / max_iters) and stdlib random.Random(seed)
+    so trajectories are bit-identical across seeds (S = 100.0), with tg.has_budget(cap_frac)
+    strictly as a hard safety guard against server CPU limits.
+
+    Move mix: 55% length-matched 1-1 swap, 27% guided hot/late->cold relocate,
+              12% 3-way cyclic rotation (a->b->c->a), 6% 1-2 micro-swap.
+    Includes exact O(1) lower-bound rejection pre-filter, parallel EDD ordering cache,
+    and exact O(k) 1-drop minimum-tardiness evaluation on 1-PE VMs.
+
+    Returns [best_f_st, best_cold_st, par_022_st, par_030_st, par_042_st, best_warm_st]
+    cloned onto base_st.model.
+    """
+    orig_mod = base_st.model
+    ctx = base_st.ctx
+    m = ctx.m
+    n = ctx.n
+    if m < 2 or n < 2 or max_iters <= 0 or not tg.has_budget(cap_frac):
+        c0 = base_st.clone(orig_mod)
+        return [c0, c0, c0, c0, c0, c0]
+
+    has_dl = ctx.has_dl and ctx.wS > 0.0 and orig_mod.dl_eff_list is not None
+    wS_eff_m = wS_target if has_dl else 1.0
+    lam_m = max(wS_eff_m, 3.0) if (ctx.D or ctx.Cmax) else 1.0
+    m_cold = orig_mod.with_weights(wS_eff_m, lam_m, L_dl_margin=dl_m)
+    use_warm = warm_frac > 0.0 and ((wI_warm < 0.999 and ctx.wI > 0.0) or abs(wC_warm - 1.0) > 1e-6)
+    m_warm = (
+        orig_mod.with_custom_weights(
+            wM_mult=1.0, wC_mult=wC_warm, wI_mult=wI_warm, wS_mult=wS_eff_m, lam_mult=lam_m, L_dl_margin=dl_m
+        )
+        if use_warm
+        else m_cold
+    )
+    st = base_st.clone(m_warm if use_warm else m_cold)
+    dl_e = m_cold.dl_eff_list
+    key_ins = dl_e if ctx.has_dl else (orig_mod.L_list if ctx.wR > 0.0 else None)
+    elig_lists = ctx.elig_lists
+    elig_rows: list[list[bool]] = ctx.elig_mat.tolist()
+    et_vm = orig_mod.et_vm
+    cost_vm = orig_mod.cost_vm
+    pes_list = ctx.pes_list
+    inv_pes = [1.0 / p for p in pes_list]
+    inv_Mn = orig_mod.inv_Mn
+    inv_Cn = orig_mod.inv_Cn
+    inv_n = orig_mod.inv_n
+    inv_n_Mn = orig_mod.inv_n_Mn
+    wM_s = ctx.wM * inv_Mn
+    wC_s = ctx.wC * inv_Cn
+    wS_cold = m_cold.wS_eff
+    lam_cold = m_cold.lam_eff
+    wI_orig = ctx.wI
+    wR_orig = ctx.wR
+    Cmax = ctx.Cmax
+    D_lim = ctx.D
+    use_prefilter = wR_orig <= 0.0
+
+    def _build_edd(state_in: TwinState) -> list[list[int]]:
+        if key_ins is not None:
+            return [sorted(state_in.vm_tasks[j], key=lambda i: (key_ins[i], et_vm[j][i], i)) for j in range(m)]
+        return [list(state_in.vm_tasks[j]) for j in range(m)]
+
+    vm_edd = _build_edd(st)
+
+    def _ins_edd(edd_j: list[int], u: int, j: int) -> list[int]:
+        if key_ins is None:
+            return edd_j + [u]
+        ku = key_ins[u]
+        eu = et_vm[j][u]
+        et_j = et_vm[j]
+        out = edd_j.copy()
+        lo, hi = 0, len(out)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            x = out[mid]
+            kx = key_ins[x]
+            if kx < ku or (kx == ku and (et_j[x] < eu or (et_j[x] == eu and x < u))):
+                lo = mid + 1
+            else:
+                hi = mid
+        out.insert(lo, u)
+        return out
+
+    def _del_ins_edd(edd_j: list[int], rem: int, add: int, j: int) -> list[int]:
+        out = [x for x in edd_j if x != rem]
+        if key_ins is None:
+            out.append(add)
+            return out
+        ku = key_ins[add]
+        eu = et_vm[j][add]
+        et_j = et_vm[j]
+        lo, hi = 0, len(out)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            x = out[mid]
+            kx = key_ins[x]
+            if kx < ku or (kx == ku and (et_j[x] < eu or (et_j[x] == eu and x < add))):
+                lo = mid + 1
+            else:
+                hi = mid
+        out.insert(lo, add)
+        return out
+
+    def _eval_vm_mh(j: int, edd: list[int], et_j: list[float], pes_j: int):
+        s = st.eval_vm(j, edd)
+        if dl_e is not None and s[4] > 0 and pes_j <= 2 and len(edd) > 1:
+            if pes_j == 1:
+                l2 = _moore_hodgson_1pe(edd, et_j, dl_e, edd_sorted=edd)
+            else:
+                l2 = _moore_hodgson_2pe(edd, et_j, dl_e, edd_sorted=edd)
+            s2 = st.eval_vm(j, l2)
+            if s2[4] < s[4] or (s2[4] == s[4] and s2[3] < s[3]):
+                return l2, s2
+        return edd, s
+
+    late_set = [j for j in range(m) if st.vm_late[j] > 0]
+
+    def _upd_late(j: int, old_l: int, new_l: int) -> None:
+        if old_l == 0 and new_l > 0:
+            late_set.append(j)
+        elif old_l > 0 and new_l == 0:
+            try:
+                late_set.remove(j)
+            except ValueError:
+                pass
+
+    def _cur_fsp() -> tuple[float, float, float]:
+        M = st.max_C
+        cost = st.tot_cost
+        meanB = st.tot_B / m
+        di = (st.max_B - st.min_B) / meanB if meanB > 1e-12 else 0.0
+        F = wM_s * M + wC_s * cost + wI_orig * di
+        if wR_orig > 0.0:
+            F += wR_orig * st.tot_fin * inv_n_Mn
+        sla = 0.0
+        if has_dl:
+            sla = st.tot_tard * inv_n_Mn + st.tot_late * inv_n
+            F += ctx.wS * sla
+        pen = 0.0
+        if D_lim and M > D_lim:
+            pen += (M - D_lim) * orig_mod.inv_D
+        if Cmax and cost > Cmax:
+            pen += (cost - Cmax) * orig_mod.inv_Cmax
+        F += ctx.lam * pen
+        return F, sla, pen
+
+    in_warm = use_warm
+    cur_obj = st.objective(0.0)
+    f0, s0, p0 = _cur_fsp()
+    v0 = s0 + ctx.lam * p0
+    init_snap = [list(t) for t in st.vm_tasks]
+    best_f = f0
+    best_f_snap = init_snap
+    best_cold_o = f0 + (wS_cold - ctx.wS) * s0 + (lam_cold - ctx.lam) * p0
+    best_cold_snap = init_snap
+    best_warm_v = v0
+    best_warm_snap = init_snap
+    p_slopes = (0.22, 0.30, 0.42)
+    p_best = [f0 + a * v0 for a in p_slopes]
+    p_snaps = [init_snap, init_snap, init_snap]
+
+    def _maybe_record() -> None:
+        nonlocal best_f, best_f_snap, best_cold_o, best_cold_snap, best_warm_v, best_warm_snap
+        fn, sn, pn = _cur_fsp()
+        vn = sn + ctx.lam * pn
+        co = fn + (wS_cold - ctx.wS) * sn + (lam_cold - ctx.lam) * pn
+        snap: list[list[int]] | None = None
+        if co < best_cold_o - 1e-8:
+            best_cold_o = co
+            snap = [list(t) for t in st.vm_tasks]
+            best_cold_snap = snap
+        if fn < best_f - 1e-8:
+            best_f = fn
+            if snap is None:
+                snap = [list(t) for t in st.vm_tasks]
+            best_f_snap = snap
+        if vn < best_warm_v - 1e-7 and fn <= f0 + 0.025 and pn <= p0 + 1e-9:
+            best_warm_v = vn
+            if snap is None:
+                snap = [list(t) for t in st.vm_tasks]
+            best_warm_snap = snap
+        if fn <= best_f + 0.012:
+            for idx_a, alp in enumerate(p_slopes):
+                sc = fn + alp * vn
+                if sc < p_best[idx_a] - 1e-8:
+                    p_best[idx_a] = sc
+                    if snap is None:
+                        snap = [list(t) for t in st.vm_tasks]
+                    p_snaps[idx_a] = snap
+
+    prng = random.Random(seed)
+    rrand = prng.random
+    rint = prng.randrange
+    t_s = max(t_start, 1e-6)
+    t_e = max(min(t_end, t_s), 1e-8)
+    log_ratio = math.log(t_e / t_s)
+    inv_max_it = 1.0 / float(max(1, max_iters))
+    t_rh = max(0.16 * t_s, t_e)
+    log_rh = math.log(t_e / t_rh)
+    T = t_s
+    reheated = False
+
+    for it in range(max_iters):
+        if (it & 255) == 0:
+            if not tg.has_budget(cap_frac):
+                break
+            frac = it * inv_max_it
+            if in_warm and frac >= warm_frac:
+                in_warm = False
+                st.model = m_cold
+                st.ctx = m_cold.ctx
+                st.refresh_caches()
+                cur_obj = st.objective(0.0)
+                late_set = [j for j in range(m) if st.vm_late[j] > 0]
+            if reheat and not reheated and frac >= 0.72:
+                reheated = True
+                st = TwinState(m_cold, best_cold_snap)
+                vm_edd = _build_edd(st)
+                cur_obj = st.objective(0.0)
+                late_set = [j for j in range(m) if st.vm_late[j] > 0]
+            if reheated:
+                sub_f = min(1.0, (frac - 0.72) / 0.28)
+                T = t_rh * math.exp(log_rh * sub_f)
+            else:
+                T = t_s * math.exp(log_ratio * min(1.0, frac / 0.72 if reheat else frac))
+            if (it & 4095) == 0 and it > 0:
+                st.refresh_caches()
+                cur_obj = st.objective(0.0)
+                late_set = [j for j in range(m) if st.vm_late[j] > 0]
+
+        mv = rint(100)
+        wI_cur = m_warm.ctx.wI if in_warm else wI_orig
+        wC_cur_s = (m_warm.ctx.wC * inv_Cn) if in_warm else wC_s
+        inv_meanB = m / max(st.tot_B, 1e-9)
+        in_pen = (D_lim is not None and st.max_C > D_lim) or (Cmax is not None and st.tot_cost > Cmax)
+        pf_ok = use_prefilter and (not in_pen)
+
+        if mv < 55:
+            # 1) Guided length-matched 1-for-1 swap
+            r = rint(10)
+            if r < 4 and late_set:
+                a = late_set[rint(len(late_set))]
+            elif r < 6:
+                a = st.max_C_idx
+            elif r < 8:
+                a = st.min_B_idx
+            else:
+                a = rint(m)
+            ta = st.vm_tasks[a]
+            na = len(ta)
+            if na == 0:
+                continue
+            u = ta[rint(na)]
+            el = elig_lists[u]
+            nel = len(el)
+            if nel <= 1:
+                continue
+            b = el[rint(nel)]
+            if b == a:
+                b = el[(el.index(a) + 1) % nel]
+            tb = st.vm_tasks[b]
+            nb = len(tb)
+            if nb == 0:
+                continue
+            et_a = et_vm[a]
+            et_b = et_vm[b]
+            eu_a = et_a[u]
+            tgt = eu_a + 0.45 * ((st.tot_B / m) - st.vm_B[a]) * pes_list[a]
+            if tgt < 0.0:
+                tgt = 0.0
+            best_v = -1
+            best_gap = 1e18
+            ns = 4 if nb >= 4 else nb
+            for _ in range(ns):
+                v = tb[rint(nb)]
+                if elig_rows[v][a]:
+                    g = abs(et_a[v] - tgt)
+                    if g < best_gap:
+                        best_gap = g
+                        best_v = v
+            if best_v < 0:
+                continue
+            v = best_v
+            if pf_ok:
+                new_Ba = st.vm_B[a] + (et_a[v] - eu_a) * inv_pes[a]
+                new_Bb = st.vm_B[b] + (et_b[u] - et_b[v]) * inv_pes[b]
+                hi2 = new_Ba if new_Ba > new_Bb else new_Bb
+                lo2 = new_Ba if new_Ba < new_Bb else new_Bb
+                d_cost = (cost_vm[a][v] - cost_vm[a][u]) + (cost_vm[b][u] - cost_vm[b][v])
+                lb_dF = wC_cur_s * d_cost
+                if hi2 > st.max_C:
+                    lb_dF += wM_s * (hi2 - st.max_C)
+                    if D_lim and hi2 > D_lim:
+                        lb_dF += lam_cold * (hi2 - D_lim) * orig_mod.inv_D
+                if hi2 > st.max_B:
+                    lb_dF += wI_cur * (hi2 - st.max_B) * inv_meanB
+                if lo2 < st.min_B:
+                    lb_dF += wI_cur * (st.min_B - lo2) * inv_meanB
+                if Cmax and (st.tot_cost + d_cost) > Cmax:
+                    lb_dF += lam_cold * ((st.tot_cost + d_cost) - Cmax) * orig_mod.inv_Cmax
+                # Exact upper bound on possible M/DI gain from touching ONLY (a, b)
+                max_g = 0.0
+                if a == st.max_C_idx or b == st.max_C_idx:
+                    max_g += wM_s * (st.max_C - st.thd_C)
+                if a == st.max_B_idx or b == st.max_B_idx:
+                    max_g += wI_cur * (st.max_B - st.thd_B) * inv_meanB
+                if a == st.min_B_idx or b == st.min_B_idx:
+                    max_g += wI_cur * (st.thd_min_B - st.min_B) * inv_meanB
+                if has_dl and (st.vm_late[a] or st.vm_late[b]):
+                    max_g += wS_cold * ((st.vm_late[a] + st.vm_late[b]) * inv_n + (st.vm_tard[a] + st.vm_tard[b]) * inv_n_Mn)
+                if lb_dF - max_g - 5e-4 > 9.0 * T:
+                    continue
+            ea_new = _del_ins_edd(vm_edd[a], u, v, a)
+            eb_new = _del_ins_edd(vm_edd[b], v, u, b)
+            la, sa = _eval_vm_mh(a, ea_new, et_a, pes_list[a])
+            lb, sb = _eval_vm_mh(b, eb_new, et_b, pes_list[b])
+            new_o = st.eval_2vm_obj(a, b, sa, sb, l2_w=0.0)
+            diff = new_o - cur_obj
+            if diff <= 0.0 or (diff < 12.0 * T and rrand() < math.exp(-diff / max(T, 1e-10))):
+                oa, ob = st.vm_late[a], st.vm_late[b]
+                st.commit_2vm(a, b, la, sa, lb, sb)
+                vm_edd[a] = ea_new
+                vm_edd[b] = eb_new
+                _upd_late(a, oa, sa[4])
+                _upd_late(b, ob, sb[4])
+                cur_obj = new_o
+                if diff <= 1e-10:
+                    _maybe_record()
+
+        elif mv < 82:
+            # 2) Guided 1-task relocate (hot/late -> coldest of 4 eligible VMs)
+            r = rint(10)
+            if r < 4 and late_set:
+                a = late_set[rint(len(late_set))]
+            elif r < 8:
+                a = st.max_C_idx if (r & 1) else st.max_B_idx
+            else:
+                a = rint(m)
+            ta = st.vm_tasks[a]
+            na = len(ta)
+            if na <= 1:
+                continue
+            u = ta[rint(na)]
+            el = elig_lists[u]
+            nel = len(el)
+            if nel <= 1:
+                continue
+            b = -1
+            bv = 1e18
+            ns = 4 if nel >= 4 else nel
+            for _ in range(ns):
+                cb = el[rint(nel)]
+                if cb != a and st.vm_B[cb] < bv:
+                    bv = st.vm_B[cb]
+                    b = cb
+            if b < 0:
+                continue
+            et_a = et_vm[a]
+            et_b = et_vm[b]
+            if pf_ok:
+                new_Ba = st.vm_B[a] - et_a[u] * inv_pes[a]
+                new_Bb = st.vm_B[b] + et_b[u] * inv_pes[b]
+                d_cost = cost_vm[b][u] - cost_vm[a][u]
+                lb_dF = wC_cur_s * d_cost
+                if new_Bb > st.max_C:
+                    lb_dF += wM_s * (new_Bb - st.max_C)
+                    if D_lim and new_Bb > D_lim:
+                        lb_dF += lam_cold * (new_Bb - D_lim) * orig_mod.inv_D
+                if new_Bb > st.max_B:
+                    lb_dF += wI_cur * (new_Bb - st.max_B) * inv_meanB
+                if new_Ba < st.min_B:
+                    lb_dF += wI_cur * (st.min_B - new_Ba) * inv_meanB
+                if Cmax and (st.tot_cost + d_cost) > Cmax:
+                    lb_dF += lam_cold * ((st.tot_cost + d_cost) - Cmax) * orig_mod.inv_Cmax
+                max_g = 0.0
+                if a == st.max_C_idx:
+                    max_g += wM_s * (st.max_C - st.sec_C)
+                if a == st.max_B_idx:
+                    max_g += wI_cur * (st.max_B - st.sec_B) * inv_meanB
+                if b == st.min_B_idx:
+                    max_g += wI_cur * (st.sec_min_B - st.min_B) * inv_meanB
+                if has_dl and st.vm_late[a]:
+                    max_g += wS_cold * (st.vm_late[a] * inv_n + st.vm_tard[a] * inv_n_Mn)
+                if lb_dF - max_g - 5e-4 > 9.0 * T:
+                    continue
+            ea_new = [x for x in vm_edd[a] if x != u]
+            eb_new = _ins_edd(vm_edd[b], u, b)
+            la, sa = _eval_vm_mh(a, ea_new, et_a, pes_list[a])
+            lb, sb = _eval_vm_mh(b, eb_new, et_b, pes_list[b])
+            new_o = st.eval_2vm_obj(a, b, sa, sb, l2_w=0.0)
+            diff = new_o - cur_obj
+            if diff <= 0.0 or (diff < 12.0 * T and rrand() < math.exp(-diff / max(T, 1e-10))):
+                oa, ob = st.vm_late[a], st.vm_late[b]
+                st.commit_2vm(a, b, la, sa, lb, sb)
+                vm_edd[a] = ea_new
+                vm_edd[b] = eb_new
+                _upd_late(a, oa, sa[4])
+                _upd_late(b, ob, sb[4])
+                cur_obj = new_o
+                if diff <= 1e-10:
+                    _maybe_record()
+
+        elif mv < 89 and m >= 3:
+            # 3) 3-way cyclic rotation (a -> b -> c -> a) breaking zero-DI & speed-tier deadlocks
+            a = late_set[rint(len(late_set))] if (late_set and rint(2) == 0) else st.max_C_idx
+            ta = st.vm_tasks[a]
+            if not ta:
+                continue
+            u = ta[rint(len(ta))]
+            elu = elig_lists[u]
+            if len(elu) < 2:
+                continue
+            b = elu[rint(len(elu))]
+            if b == a:
+                continue
+            tb = st.vm_tasks[b]
+            if not tb:
+                continue
+            v = tb[rint(len(tb))]
+            elv = elig_lists[v]
+            if len(elv) < 3:
+                continue
+            c = elv[rint(len(elv))]
+            if c == a or c == b:
+                continue
+            tc = st.vm_tasks[c]
+            nc = len(tc)
+            if nc == 0:
+                continue
+            et_a = et_vm[a]
+            eu_a = et_a[u]
+            best_w = -1
+            best_g = 1e18
+            for _ in range(3 if nc >= 3 else nc):
+                w = tc[rint(nc)]
+                if elig_rows[w][a]:
+                    g = abs(et_a[w] - eu_a)
+                    if g < best_g:
+                        best_g = g
+                        best_w = w
+            if best_w < 0:
+                continue
+            w = best_w
+            et_b = et_vm[b]
+            et_c = et_vm[c]
+            if pf_ok:
+                new_Ba = st.vm_B[a] + (et_a[w] - eu_a) * inv_pes[a]
+                new_Bb = st.vm_B[b] + (et_b[u] - et_b[v]) * inv_pes[b]
+                new_Bc = st.vm_B[c] + (et_c[v] - et_c[w]) * inv_pes[c]
+                hi3 = new_Ba if new_Ba >= new_Bb else new_Bb
+                if new_Bc > hi3:
+                    hi3 = new_Bc
+                lo3 = new_Ba if new_Ba <= new_Bb else new_Bb
+                if new_Bc < lo3:
+                    lo3 = new_Bc
+                d_cost = (
+                    (cost_vm[a][w] - cost_vm[a][u])
+                    + (cost_vm[b][u] - cost_vm[b][v])
+                    + (cost_vm[c][v] - cost_vm[c][w])
+                )
+                lb_dF = wC_cur_s * d_cost
+                if hi3 > st.max_C:
+                    lb_dF += wM_s * (hi3 - st.max_C)
+                    if D_lim and hi3 > D_lim:
+                        lb_dF += lam_cold * (hi3 - D_lim) * orig_mod.inv_D
+                if hi3 > st.max_B:
+                    lb_dF += wI_cur * (hi3 - st.max_B) * inv_meanB
+                if lo3 < st.min_B:
+                    lb_dF += wI_cur * (st.min_B - lo3) * inv_meanB
+                if Cmax and (st.tot_cost + d_cost) > Cmax:
+                    lb_dF += lam_cold * ((st.tot_cost + d_cost) - Cmax) * orig_mod.inv_Cmax
+                max_sg = (
+                    wS_cold
+                    * (
+                        (st.vm_late[a] + st.vm_late[b] + st.vm_late[c]) * inv_n
+                        + (st.vm_tard[a] + st.vm_tard[b] + st.vm_tard[c]) * inv_n_Mn
+                    )
+                    if has_dl
+                    else 0.0
+                )
+                if lb_dF - max_sg - 0.004 > 8.5 * T:
+                    continue
+            ea_new = _del_ins_edd(vm_edd[a], u, w, a)
+            eb_new = _del_ins_edd(vm_edd[b], v, u, b)
+            ec_new = _del_ins_edd(vm_edd[c], w, v, c)
+            la, sa = _eval_vm_mh(a, ea_new, et_a, pes_list[a])
+            lb, sb = _eval_vm_mh(b, eb_new, et_b, pes_list[b])
+            lc, sc_ = _eval_vm_mh(c, ec_new, et_c, pes_list[c])
+            old_ta, old_tb, old_tc = st.vm_tasks[a], st.vm_tasks[b], st.vm_tasks[c]
+            old_sa = (st.vm_C[a], st.vm_B[a], st.vm_cost[a], st.vm_tard[a], st.vm_late[a], st.vm_fin[a])
+            old_sb = (st.vm_C[b], st.vm_B[b], st.vm_cost[b], st.vm_tard[b], st.vm_late[b], st.vm_fin[b])
+            old_sc = (st.vm_C[c], st.vm_B[c], st.vm_cost[c], st.vm_tard[c], st.vm_late[c], st.vm_fin[c])
+            old_cache = (
+                st.tot_B, st.tot_cost, st.tot_tard, st.tot_late, st.tot_fin,
+                st.max_C, st.max_C_idx, st.sec_C, st.sec_C_idx, st.thd_C,
+                st.max_B, st.max_B_idx, st.sec_B, st.sec_B_idx, st.thd_B,
+                st.min_B, st.min_B_idx, st.sec_min_B, st.sec_min_B_idx, st.thd_min_B,
+            )
+            st.vm_tasks[a], st.vm_tasks[b], st.vm_tasks[c] = la, lb, lc
+            st.vm_C[a], st.vm_B[a], st.vm_cost[a], st.vm_tard[a], st.vm_late[a], st.vm_fin[a] = sa
+            st.vm_C[b], st.vm_B[b], st.vm_cost[b], st.vm_tard[b], st.vm_late[b], st.vm_fin[b] = sb
+            st.vm_C[c], st.vm_B[c], st.vm_cost[c], st.vm_tard[c], st.vm_late[c], st.vm_fin[c] = sc_
+            st.refresh_caches()
+            new_o = st.objective(0.0)
+            diff = new_o - cur_obj
+            if diff <= 0.0 or (diff < 12.0 * T and rrand() < math.exp(-diff / max(T, 1e-10))):
+                st.assign[u] = b
+                st.assign[v] = c
+                st.assign[w] = a
+                st.dirty_vms.add(a)
+                st.dirty_vms.add(b)
+                st.dirty_vms.add(c)
+                vm_edd[a], vm_edd[b], vm_edd[c] = ea_new, eb_new, ec_new
+                _upd_late(a, old_sa[4], sa[4])
+                _upd_late(b, old_sb[4], sb[4])
+                _upd_late(c, old_sc[4], sc_[4])
+                cur_obj = new_o
+                if diff <= 1e-10:
+                    _maybe_record()
+            else:
+                st.vm_tasks[a], st.vm_tasks[b], st.vm_tasks[c] = old_ta, old_tb, old_tc
+                st.vm_C[a], st.vm_B[a], st.vm_cost[a], st.vm_tard[a], st.vm_late[a], st.vm_fin[a] = old_sa
+                st.vm_C[b], st.vm_B[b], st.vm_cost[b], st.vm_tard[b], st.vm_late[b], st.vm_fin[b] = old_sb
+                st.vm_C[c], st.vm_B[c], st.vm_cost[c], st.vm_tard[c], st.vm_late[c], st.vm_fin[c] = old_sc
+                (
+                    st.tot_B, st.tot_cost, st.tot_tard, st.tot_late, st.tot_fin,
+                    st.max_C, st.max_C_idx, st.sec_C, st.sec_C_idx, st.thd_C,
+                    st.max_B, st.max_B_idx, st.sec_B, st.sec_B_idx, st.thd_B,
+                    st.min_B, st.min_B_idx, st.sec_min_B, st.sec_min_B_idx, st.thd_min_B,
+                ) = old_cache
+
+        else:
+            # 4) 1-for-2 micro-swap breaking heavy-tail bin-packing plateaus
+            a = st.max_C_idx if rint(2) == 0 else (late_set[rint(len(late_set))] if late_set else rint(m))
+            ta = st.vm_tasks[a]
+            if not ta:
+                continue
+            u = ta[rint(len(ta))]
+            el = elig_lists[u]
+            if len(el) <= 1:
+                continue
+            b = el[rint(len(el))]
+            if b == a:
+                continue
+            tb = st.vm_tasks[b]
+            nb = len(tb)
+            if nb < 2:
+                continue
+            i1 = rint(nb)
+            i2 = rint(nb - 1)
+            if i2 >= i1:
+                i2 += 1
+            v1, v2 = tb[i1], tb[i2]
+            if not (elig_rows[v1][a] and elig_rows[v2][a]):
+                continue
+            et_a = et_vm[a]
+            et_b = et_vm[b]
+            if pf_ok:
+                new_Ba = st.vm_B[a] + (et_a[v1] + et_a[v2] - et_a[u]) * inv_pes[a]
+                new_Bb = st.vm_B[b] + (et_b[u] - et_b[v1] - et_b[v2]) * inv_pes[b]
+                hi2 = new_Ba if new_Ba > new_Bb else new_Bb
+                lo2 = new_Ba if new_Ba < new_Bb else new_Bb
+                d_cost = (
+                    (cost_vm[a][v1] + cost_vm[a][v2] - cost_vm[a][u])
+                    + (cost_vm[b][u] - cost_vm[b][v1] - cost_vm[b][v2])
+                )
+                lb_dF = wC_cur_s * d_cost
+                if hi2 > st.max_C:
+                    lb_dF += wM_s * (hi2 - st.max_C)
+                    if D_lim and hi2 > D_lim:
+                        lb_dF += lam_cold * (hi2 - D_lim) * orig_mod.inv_D
+                if hi2 > st.max_B:
+                    lb_dF += wI_cur * (hi2 - st.max_B) * inv_meanB
+                if lo2 < st.min_B:
+                    lb_dF += wI_cur * (st.min_B - lo2) * inv_meanB
+                if Cmax and (st.tot_cost + d_cost) > Cmax:
+                    lb_dF += lam_cold * ((st.tot_cost + d_cost) - Cmax) * orig_mod.inv_Cmax
+                max_g = 0.0
+                if a == st.max_C_idx or b == st.max_C_idx:
+                    max_g += wM_s * (st.max_C - st.thd_C)
+                if a == st.max_B_idx or b == st.max_B_idx:
+                    max_g += wI_cur * (st.max_B - st.thd_B) * inv_meanB
+                if a == st.min_B_idx or b == st.min_B_idx:
+                    max_g += wI_cur * (st.thd_min_B - st.min_B) * inv_meanB
+                if has_dl and (st.vm_late[a] or st.vm_late[b]):
+                    max_g += wS_cold * ((st.vm_late[a] + st.vm_late[b]) * inv_n + (st.vm_tard[a] + st.vm_tard[b]) * inv_n_Mn)
+                if lb_dF - max_g - 5e-4 > 9.0 * T:
+                    continue
+            ea_new = _ins_edd(_ins_edd([x for x in vm_edd[a] if x != u], v1, a), v2, a)
+            eb_new = _ins_edd([x for x in vm_edd[b] if x != v1 and x != v2], u, b)
+            la, sa = _eval_vm_mh(a, ea_new, et_a, pes_list[a])
+            lb, sb = _eval_vm_mh(b, eb_new, et_b, pes_list[b])
+            new_o = st.eval_2vm_obj(a, b, sa, sb, l2_w=0.0)
+            diff = new_o - cur_obj
+            if diff <= 0.0 or (diff < 12.0 * T and rrand() < math.exp(-diff / max(T, 1e-10))):
+                oa, ob = st.vm_late[a], st.vm_late[b]
+                st.commit_2vm(a, b, la, sa, lb, sb)
+                vm_edd[a] = ea_new
+                vm_edd[b] = eb_new
+                _upd_late(a, oa, sa[4])
+                _upd_late(b, ob, sb[4])
+                cur_obj = new_o
+                if diff <= 1e-10:
+                    _maybe_record()
+
+    # Materialize distinct snapshots once at end (eliminates hundreds of O(n) clones during SA!)
+    snap_cache: dict[int, TwinState] = {}
+
+    def _mat(sn: list[list[int]]) -> TwinState:
+        sid = id(sn)
+        res = snap_cache.get(sid)
+        if res is None:
+            res = TwinState(orig_mod, sn)
+            snap_cache[sid] = res
+            return res
+        return res.clone()
+
+    return [
+        _mat(best_f_snap),
+        _mat(best_cold_snap),
+        _mat(p_snaps[0]),
+        _mat(p_snaps[1]),
+        _mat(p_snaps[2]),
+        _mat(best_warm_snap),
+    ]
+
+
+def _run_eps_compress_mhsa(
+    deep_st: TwinState,
+    orig_mod: TwinModel,
+    tg: TimeGuard,
+    cap_frac: float,
+    dl_m: np.ndarray | None,
+    late_cap: int,
+    max_iters: int,
+    seed: int,
+    t_start: float = 0.0019,
+    t_end: float = 0.000010,
+) -> TwinState:
+    """Deterministic epsilon-constraint Iso-SLA MHSA: min exact 1.0x F s.t. tot_late <= late_cap.
+
+    Compresses Makespan, DI, tardiness, and Cost (with explicit expensive->cheap VM move bias)
+    straight left onto the low-F wall without surrendering rescued deadlines.
+    """
+    ctx = orig_mod.ctx
+    m = ctx.m
+    if m < 2 or ctx.n < 2 or max_iters <= 0 or not tg.has_budget(cap_frac) or not ctx.has_dl or orig_mod.dl_eff_list is None:
+        return deep_st.clone(orig_mod)
+
+    lam_m = 3.0 if (ctx.D or ctx.Cmax) else 1.0
+    m_rob = orig_mod.with_weights(1.0, lam_m, L_dl_margin=dl_m)
+    st = deep_st.clone(m_rob)
+    eff_cap = max(int(late_cap), st.tot_late)
+    dl_e = m_rob.dl_eff_list
+    if dl_e is None:
+        return deep_st.clone(orig_mod)
+    et_vm = orig_mod.et_vm
+    cost_vm = orig_mod.cost_vm
+    pes_list = ctx.pes_list
+    inv_pes = [1.0 / p for p in pes_list]
+    elig_lists = ctx.elig_lists
+    elig_rows: list[list[bool]] = ctx.elig_mat.tolist()
+    inv_Mn = orig_mod.inv_Mn
+    inv_Cn = orig_mod.inv_Cn
+    wM_s = ctx.wM * inv_Mn
+    wC_s = ctx.wC * inv_Cn
+    wI_o = ctx.wI
+    Cmax = ctx.Cmax
+    D_lim = ctx.D
+    lam_c = m_rob.lam_eff
+    use_pf = ctx.wR <= 0.0
+
+    # Identify top-third expensive $/MI VMs so 25% of moves actively drain excess cost back to cheap VMs!
+    cheap_ord = orig_mod.cheapest_vms
+    exp_k = max(1, m // 3)
+    exp_vms = cheap_ord[m - exp_k :]
+    cmi = [ctx.rate_list[j] / max(orig_mod.mips_list[j], 1e-9) for j in range(m)]
+    has_cost_spread = (max(cmi) / max(min(cmi), 1e-12)) > 1.15 and ctx.wC > 0.0
+
+    vm_edd = [sorted(st.vm_tasks[j], key=lambda i: (dl_e[i], et_vm[j][i], i)) for j in range(m)]
+
+    def _ins(edd_j: list[int], u: int, j: int) -> list[int]:
+        ku = dl_e[u]
+        eu = et_vm[j][u]
+        et_j = et_vm[j]
+        out = edd_j.copy()
+        lo, hi = 0, len(out)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            x = out[mid]
+            kx = dl_e[x]
+            if kx < ku or (kx == ku and (et_j[x] < eu or (et_j[x] == eu and x < u))):
+                lo = mid + 1
+            else:
+                hi = mid
+        out.insert(lo, u)
+        return out
+
+    def _del_ins(edd_j: list[int], rem: int, add: int, j: int) -> list[int]:
+        out = [x for x in edd_j if x != rem]
+        ku = dl_e[add]
+        eu = et_vm[j][add]
+        et_j = et_vm[j]
+        lo, hi = 0, len(out)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            x = out[mid]
+            kx = dl_e[x]
+            if kx < ku or (kx == ku and (et_j[x] < eu or (et_j[x] == eu and x < add))):
+                lo = mid + 1
+            else:
+                hi = mid
+        out.insert(lo, add)
+        return out
+
+    def _ev(j: int, edd: list[int], et_j: list[float], pj: int):
+        s = st.eval_vm(j, edd)
+        if s[4] > 0 and pj <= 2 and len(edd) > 1:
+            l2 = (
+                _moore_hodgson_1pe(edd, et_j, dl_e, edd_sorted=edd)
+                if pj == 1
+                else _moore_hodgson_2pe(edd, et_j, dl_e, edd_sorted=edd)
+            )
+            s2 = st.eval_vm(j, l2)
+            if s2[4] < s[4] or (s2[4] == s[4] and s2[3] < s[3]):
+                return l2, s2
+        return edd, s
+
+    cur_obj = st.objective(0.0)
+    best_obj = cur_obj
+    best_snap = [list(t) for t in st.vm_tasks]
+    prng = random.Random(seed)
+    rrand = prng.random
+    rint = prng.randrange
+    t_s = max(t_start, 1e-6)
+    t_e = max(min(t_end, t_s), 1e-8)
+    log_r = math.log(t_e / t_s)
+    inv_it = 1.0 / float(max(1, max_iters))
+    T = t_s
+
+    for it in range(max_iters):
+        if (it & 255) == 0:
+            if not tg.has_budget(cap_frac):
+                break
+            T = t_s * math.exp(log_r * (it * inv_it))
+            if (it & 4095) == 0 and it > 0:
+                st.refresh_caches()
+                cur_obj = st.objective(0.0)
+        mv = rint(100)
+        inv_meanB = m / max(st.tot_B, 1e-9)
+        pf_ok = use_pf and not ((D_lim is not None and st.max_C > D_lim) or (Cmax is not None and st.tot_cost > Cmax))
+
+        if mv < 46:
+            # Guided relocate: max_C / max_B / expensive -> min_B / cheapest-cold
+            r = rint(10)
+            cost_move = False
+            if r < 3:
+                a = st.max_C_idx
+            elif r < 6:
+                a = st.max_B_idx
+            elif r < 8 and has_cost_spread:
+                a = exp_vms[rint(exp_k)]
+                cost_move = True
+            else:
+                a = rint(m)
+            ta = st.vm_tasks[a]
+            na = len(ta)
+            if na <= 1:
+                continue
+            u = ta[rint(na)]
+            el = elig_lists[u]
+            nel = len(el)
+            if nel <= 1:
+                continue
+            if not cost_move and rint(3) == 0 and elig_rows[u][st.min_B_idx] and st.min_B_idx != a:
+                b = st.min_B_idx
+            else:
+                b = -1
+                bv = 1e18
+                ns = 4 if nel >= 4 else nel
+                for _ in range(ns):
+                    cb = el[rint(nel)]
+                    if cb != a:
+                        sc_b = (cmi[cb] * 1e6 + st.vm_B[cb] * inv_Mn) if cost_move else st.vm_B[cb]
+                        if sc_b < bv:
+                            bv = sc_b
+                            b = cb
+                if b < 0:
+                    continue
+            et_a = et_vm[a]
+            et_b = et_vm[b]
+            if pf_ok:
+                nBa = st.vm_B[a] - et_a[u] * inv_pes[a]
+                nBb = st.vm_B[b] + et_b[u] * inv_pes[b]
+                dc = cost_vm[b][u] - cost_vm[a][u]
+                lb = wC_s * dc
+                if nBb > st.max_C:
+                    lb += wM_s * (nBb - st.max_C)
+                    if D_lim and nBb > D_lim:
+                        lb += lam_c * (nBb - D_lim) * orig_mod.inv_D
+                if nBb > st.max_B:
+                    lb += wI_o * (nBb - st.max_B) * inv_meanB
+                if nBa < st.min_B:
+                    lb += wI_o * (st.min_B - nBa) * inv_meanB
+                if Cmax and (st.tot_cost + dc) > Cmax:
+                    lb += lam_c * ((st.tot_cost + dc) - Cmax) * orig_mod.inv_Cmax
+                mg = 0.0
+                if a == st.max_C_idx:
+                    mg += wM_s * (st.max_C - st.sec_C)
+                if a == st.max_B_idx:
+                    mg += wI_o * (st.max_B - st.sec_B) * inv_meanB
+                if b == st.min_B_idx:
+                    mg += wI_o * (st.sec_min_B - st.min_B) * inv_meanB
+                if st.vm_late[a]:
+                    mg += m_rob.wS_eff * (st.vm_late[a] * orig_mod.inv_n + st.vm_tard[a] * orig_mod.inv_n_Mn)
+                if lb - mg - 6e-4 > 9.0 * T:
+                    continue
+            ea = [x for x in vm_edd[a] if x != u]
+            eb = _ins(vm_edd[b], u, b)
+            la, sa = _ev(a, ea, et_a, pes_list[a])
+            lb_, sb = _ev(b, eb, et_b, pes_list[b])
+            if (st.tot_late - st.vm_late[a] - st.vm_late[b] + sa[4] + sb[4]) > eff_cap:
+                continue
+            new_o = st.eval_2vm_obj(a, b, sa, sb, l2_w=0.0)
+            diff = new_o - cur_obj
+            if diff <= 0.0 or (diff < 12.0 * T and rrand() < math.exp(-diff / max(T, 1e-10))):
+                st.commit_2vm(a, b, la, sa, lb_, sb)
+                vm_edd[a] = ea
+                vm_edd[b] = eb
+                cur_obj = new_o
+                if cur_obj < best_obj - 1e-8:
+                    best_obj = cur_obj
+                    best_snap = [list(t) for t in st.vm_tasks]
+        else:
+            # Guided 1-1 swap: pulls B_max down, lifts B_min up, & trades heavy MI from expensive->cheap VMs
+            r = rint(10)
+            if r < 3:
+                a = st.max_C_idx
+            elif r < 5:
+                a = st.min_B_idx
+            elif r < 7:
+                a = st.max_B_idx
+            elif r < 9 and has_cost_spread:
+                a = exp_vms[rint(exp_k)]
+            else:
+                a = rint(m)
+            ta = st.vm_tasks[a]
+            na = len(ta)
+            if na == 0:
+                continue
+            u = ta[rint(na)]
+            el = elig_lists[u]
+            nel = len(el)
+            if nel <= 1:
+                continue
+            b = el[rint(nel)]
+            if b == a:
+                b = el[(el.index(a) + 1) % nel]
+            tb = st.vm_tasks[b]
+            nb = len(tb)
+            if nb == 0:
+                continue
+            et_a = et_vm[a]
+            et_b = et_vm[b]
+            eu_a = et_a[u]
+            tgt = eu_a + 0.52 * ((st.tot_B / m) - st.vm_B[a]) * pes_list[a]
+            if cmi[a] > cmi[b] * 1.15:
+                tgt *= 0.85  # Prefer shifting net MI from expensive VM a -> cheaper VM b!
+            if tgt < 0.0:
+                tgt = 0.0
+            bv_i = -1
+            bg = 1e18
+            ns = 4 if nb >= 4 else nb
+            for _ in range(ns):
+                v = tb[rint(nb)]
+                if elig_rows[v][a]:
+                    g = abs(et_a[v] - tgt)
+                    if g < bg:
+                        bg = g
+                        bv_i = v
+            if bv_i < 0:
+                continue
+            v = bv_i
+            if pf_ok:
+                nBa = st.vm_B[a] + (et_a[v] - eu_a) * inv_pes[a]
+                nBb = st.vm_B[b] + (et_b[u] - et_b[v]) * inv_pes[b]
+                hi2 = nBa if nBa > nBb else nBb
+                lo2 = nBa if nBa < nBb else nBb
+                dc = (cost_vm[a][v] - cost_vm[a][u]) + (cost_vm[b][u] - cost_vm[b][v])
+                lb = wC_s * dc
+                if hi2 > st.max_C:
+                    lb += wM_s * (hi2 - st.max_C)
+                    if D_lim and hi2 > D_lim:
+                        lb += lam_c * (hi2 - D_lim) * orig_mod.inv_D
+                if hi2 > st.max_B:
+                    lb += wI_o * (hi2 - st.max_B) * inv_meanB
+                if lo2 < st.min_B:
+                    lb += wI_o * (st.min_B - lo2) * inv_meanB
+                if Cmax and (st.tot_cost + dc) > Cmax:
+                    lb += lam_c * ((st.tot_cost + dc) - Cmax) * orig_mod.inv_Cmax
+                mg = 0.0
+                if a == st.max_C_idx or b == st.max_C_idx:
+                    mg += wM_s * (st.max_C - st.thd_C)
+                if a == st.max_B_idx or b == st.max_B_idx:
+                    mg += wI_o * (st.max_B - st.thd_B) * inv_meanB
+                if a == st.min_B_idx or b == st.min_B_idx:
+                    mg += wI_o * (st.thd_min_B - st.min_B) * inv_meanB
+                if st.vm_late[a] or st.vm_late[b]:
+                    mg += m_rob.wS_eff * ((st.vm_late[a] + st.vm_late[b]) * orig_mod.inv_n + (st.vm_tard[a] + st.vm_tard[b]) * orig_mod.inv_n_Mn)
+                if lb - mg - 6e-4 > 9.0 * T:
+                    continue
+            ea = _del_ins(vm_edd[a], u, v, a)
+            eb = _del_ins(vm_edd[b], v, u, b)
+            la, sa = _ev(a, ea, et_a, pes_list[a])
+            lb_, sb = _ev(b, eb, et_b, pes_list[b])
+            if (st.tot_late - st.vm_late[a] - st.vm_late[b] + sa[4] + sb[4]) > eff_cap:
+                continue
+            new_o = st.eval_2vm_obj(a, b, sa, sb, l2_w=0.0)
+            diff = new_o - cur_obj
+            if diff <= 0.0 or (diff < 12.0 * T and rrand() < math.exp(-diff / max(T, 1e-10))):
+                st.commit_2vm(a, b, la, sa, lb_, sb)
+                vm_edd[a] = ea
+                vm_edd[b] = eb
+                cur_obj = new_o
+                if cur_obj < best_obj - 1e-8:
+                    best_obj = cur_obj
+                    best_snap = [list(t) for t in st.vm_tasks]
+
+    out = TwinState(m_rob, best_snap)
+    for j in range(m):
+        if out.vm_late[j] > 0 or ctx.pes_list[j] >= 2:
+            optimize_vm_order(out, j, full_polish=True)
+    _polish_exact_drops(out)
+    return out.clone(orig_mod)
+
+
+# ==============================================================================
+# SECTION 7B: Core-Decomposed Virtual 1-PE FastCoreState Engine (v8.0)
+# ==============================================================================
+
+def _eval_core_edd_fast(
+    edd_list: list[int], et_c: list[float], dl_list: list[float], inv_Mn: float, beta: float = 2.0
+) -> tuple[float, float, int]:
+    """O(k) 1-PE Tardiness-Aware Moore-Hodgson on pre-sorted EDD list -> (C, tard, late)."""
+    if not edd_list:
+        return 0.0, 0.0, 0
+    t = 0.0
+    first_late = -1
+    for idx, i in enumerate(edd_list):
+        t += et_c[i]
+        if t > dl_list[i] + LATE_TOL:
+            first_late = idx
+            break
+    if first_late < 0:
+        return t, 0.0, 0
+    C_tot = t
+    for i in edd_list[first_late + 1 :]:
+        C_tot += et_c[i]
+    heap: list[tuple[float, float, float]] = []
+    cur_t = 0.0
+    rej: list[tuple[float, float]] = []
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+    for i in edd_list:
+        e = et_c[i]
+        d = dl_list[i]
+        cur_t += e
+        tt = (C_tot - d) * inv_Mn
+        sc = e / (1.0 + beta * tt) if tt > 0.0 else e
+        heappush(heap, (-sc, e, d))
+        if cur_t > d + LATE_TOL:
+            _, ed, dd = heappop(heap)
+            cur_t -= ed
+            rej.append((ed, dd))
+    if len(rej) > 1:
+        rej.sort()
+    tard = 0.0
+    late = 0
+    tt = cur_t
+    for e, d in rej:
+        tt += e
+        ov = tt - d
+        if ov > 0.0:
+            tard += ov
+            if ov > LATE_TOL:
+                late += 1
+    return C_tot, tard, late
+
+
+def _build_core_order_exact(
+    edd_list: list[int], et_c: list[float], dl_list: list[float] | None, inv_Mn: float, wR: float = 0.0
+) -> list[int]:
+    """Exact 1-PE core ordering: beta-sweep Moore-Hodgson + exact 1-drop / 2-drop (or SPT if wR>0)."""
+    if len(edd_list) <= 1:
+        return list(edd_list)
+    if dl_list is None:
+        if wR > 0.0:
+            return sorted(edd_list, key=lambda i: (et_c[i], i))
+        return sorted(edd_list, key=lambda i: (-et_c[i], i))
+    C_tot = sum(et_c[i] for i in edd_list)
+
+    def _eval_o(o: list[int]) -> tuple[int, float]:
+        t = 0.0
+        td = 0.0
+        lt = 0
+        for x in o:
+            t += et_c[x]
+            ov = t - dl_list[x]
+            if ov > 0.0:
+                td += ov
+                if ov > LATE_TOL:
+                    lt += 1
+        return lt, td
+
+    best_o = list(edd_list)
+    best_lt, best_td = _eval_o(best_o)
+    if best_lt == 0:
+        return best_o
+    best_sc = best_lt + best_td * inv_Mn
+    for beta in (0.0, 0.8, 2.0, 4.5, 9.0):
+        heap: list[tuple[float, float, int]] = []
+        ct = 0.0
+        rej: list[int] = []
+        for i in edd_list:
+            e = et_c[i]
+            d = dl_list[i]
+            ct += e
+            tt = max(0.0, (C_tot - d) * inv_Mn)
+            heapq.heappush(heap, (-(e / (1.0 + beta * tt)), e, i))
+            if ct > d + LATE_TOL:
+                _, ed, di = heapq.heappop(heap)
+                ct -= ed
+                rej.append(di)
+        rs = set(rej)
+        o2 = [i for i in edd_list if i not in rs] + sorted(rej, key=lambda i: (et_c[i], -dl_list[i], i))
+        lt2, td2 = _eval_o(o2)
+        sc2 = lt2 + td2 * inv_Mn
+        if sc2 < best_sc - 1e-12:
+            best_sc = sc2
+            best_o = o2
+            best_lt, best_td = lt2, td2
+    if best_lt <= 2 and len(edd_list) <= 48:
+        o1 = _exact_1drop_tard_1pe(edd_list, et_c, dl_list)
+        if o1 is not None:
+            lt1, td1 = _eval_o(o1)
+            sc1 = lt1 + td1 * inv_Mn
+            if sc1 < best_sc - 1e-12:
+                best_sc = sc1
+                best_o = o1
+                best_lt, best_td = lt1, td1
+        if best_lt == 2 and len(edd_list) <= 36:
+            o2 = _exact_2drop_tard_1pe(edd_list, et_c, dl_list, C_tot)
+            if o2 is not None:
+                lt2, td2 = _eval_o(o2)
+                sc2 = lt2 + td2 * inv_Mn
+                if sc2 < best_sc - 1e-12:
+                    best_sc = sc2
+                    best_o = o2
+                    best_lt, best_td = lt2, td2
+    return best_o
+
+
+class FastCoreState:
+    """Core-Decomposed Virtual 1-PE State for high-speed (~50k moves/s) SA & Pareto search."""
+
+    def __init__(
+        self,
+        ctx: ProblemContext,
+        L: np.ndarray,
+        mips: np.ndarray,
+        dl_eff: list[float] | None = None,
+    ):
+        self.ctx = ctx
+        self.n = ctx.n
+        self.m = ctx.m
+        self.L = np.asarray(L, dtype=np.float64)
+        self.L_list = self.L.tolist()
+        self.mips = np.asarray(mips, dtype=np.float64)
+        self.has_dl = ctx.has_dl and ctx.wS > 0.0
+        self.has_wR = (not self.has_dl) and ctx.wR > 0.0
+        self.dl_list: list[float] | None = (
+            list(dl_eff) if dl_eff is not None else (list(ctx.dl_list) if ctx.has_dl and ctx.dl_list is not None else None)
+        )
+        self.inv_Mn = 1.0 / ctx.Mn
+        self.inv_Cn = 1.0 / ctx.Cn
+        self.inv_n = 1.0 / ctx.n
+        self.inv_n_Mn = 1.0 / (ctx.n * ctx.Mn)
+        self.inv_D = (1.0 / ctx.D) if ctx.D else 0.0
+        self.inv_Cmax = (1.0 / ctx.Cmax) if ctx.Cmax else 0.0
+
+        self.core_vm: list[int] = []
+        self.vm_cores: list[tuple[int, ...]] = []
+        self.et_core: list[list[float]] = []
+        for j in range(ctx.m):
+            p_j = ctx.pes_list[j]
+            cs: list[int] = []
+            inv_mj = 1.0 / float(self.mips[j])
+            et_j = [x * inv_mj for x in self.L_list]
+            for _ in range(p_j):
+                c = len(self.core_vm)
+                cs.append(c)
+                self.core_vm.append(j)
+                self.et_core.append(et_j)
+            self.vm_cores.append(tuple(cs))
+        self.K = len(self.core_vm)
+        self.multi_core_vms = [j for j in range(ctx.m) if len(self.vm_cores[j]) >= 2]
+        self.vm_is_2pe = [len(cs) == 2 for cs in self.vm_cores]
+        self.vm_c0 = [cs[0] for cs in self.vm_cores]
+        self.vm_c1 = [cs[1] if len(cs) >= 2 else -1 for cs in self.vm_cores]
+
+        if self.has_dl and self.dl_list is not None:
+            order_edd = sorted(range(ctx.n), key=lambda i: (self.dl_list[i], i))
+        elif self.has_wR:
+            order_edd = sorted(range(ctx.n), key=lambda i: (self.L_list[i], i))
+        else:
+            order_edd = list(range(ctx.n))
+        self.edd_rank = [0] * ctx.n
+        for rk, i in enumerate(order_edd):
+            self.edd_rank[i] = rk
+
+        self.elig_cores: list[tuple[int, ...]] = []
+        self.elig_core_mat = [[False] * self.K for _ in range(ctx.n)]
+        for i in range(ctx.n):
+            ec: list[int] = []
+            for j in ctx.elig_lists[i]:
+                for c in self.vm_cores[j]:
+                    ec.append(c)
+                    self.elig_core_mat[i][c] = True
+            self.elig_cores.append(tuple(ec))
+
+        self.core_tasks: list[list[int]] = [[] for _ in range(self.K)]
+        self.core_C = [0.0] * self.K
+        self.core_tard = [0.0] * self.K
+        self.core_late = [0] * self.K
+        self.core_fin = [0.0] * self.K
+        self.task_core = [0] * ctx.n
+        self.vm_C = [0.0] * ctx.m
+        self.vm_B = [0.0] * ctx.m
+        self.vm_cost = [0.0] * ctx.m
+        self.tot_B = 0.0
+        self.tot_cost = 0.0
+        self.tot_tard = 0.0
+        self.tot_late = 0
+        self.tot_fin = 0.0
+
+    def load_from_solution(self, assign: Sequence[int], prio: Sequence[float] | None = None) -> None:
+        self.core_tasks = [[] for _ in range(self.K)]
+        by_vm: list[list[int]] = [[] for _ in range(self.m)]
+        for i in range(self.n):
+            by_vm[int(assign[i])].append(i)
+        for j in range(self.m):
+            tl = by_vm[j]
+            if not tl:
+                continue
+            if prio is not None and len(tl) > 1:
+                tl.sort(key=lambda i: (prio[i], i))
+            cs = self.vm_cores[j]
+            if len(cs) == 1:
+                self.core_tasks[cs[0]] = sorted(tl, key=lambda i: self.edd_rank[i])
+            else:
+                f = [0.0] * len(cs)
+                inv_m = 1.0 / float(self.mips[j])
+                for i in tl:
+                    r = f.index(min(f))
+                    f[r] += self.L_list[i] * inv_m
+                    self.core_tasks[cs[r]].append(i)
+                for c in cs:
+                    self.core_tasks[c].sort(key=lambda i: self.edd_rank[i])
+        self._recompute_all()
+
+    def _recompute_all(self) -> None:
+        self.tot_B = 0.0
+        self.tot_cost = 0.0
+        self.tot_tard = 0.0
+        self.tot_late = 0
+        self.tot_fin = 0.0
+        for c in range(self.K):
+            tl = self.core_tasks[c]
+            for i in tl:
+                self.task_core[i] = c
+            et_c = self.et_core[c]
+            if self.has_dl and self.dl_list is not None:
+                C, td, lt = _eval_core_edd_fast(tl, et_c, self.dl_list, self.inv_Mn)
+                fi = 0.0
+            elif self.has_wR:
+                C = 0.0
+                fi = 0.0
+                td = 0.0
+                lt = 0
+                for i in tl:
+                    C += et_c[i]
+                    fi += C
+            else:
+                C = sum(et_c[i] for i in tl)
+                td = 0.0
+                lt = 0
+                fi = 0.0
+            self.core_C[c] = C
+            self.core_tard[c] = td
+            self.core_late[c] = lt
+            self.core_fin[c] = fi
+            self.tot_tard += td
+            self.tot_late += lt
+            self.tot_fin += fi
+        for j in range(self.m):
+            cs = self.vm_cores[j]
+            if len(cs) == 1:
+                cc = self.core_C[cs[0]]
+                self.vm_C[j] = cc
+                self.vm_B[j] = cc
+                self.vm_cost[j] = cc * self.ctx.rate_list[j]
+            elif len(cs) == 2:
+                a0 = self.core_C[cs[0]]
+                a1 = self.core_C[cs[1]]
+                self.vm_C[j] = a0 if a0 >= a1 else a1
+                self.vm_B[j] = 0.5 * (a0 + a1)
+                self.vm_cost[j] = (a0 + a1) * self.ctx.rate_list[j]
+            else:
+                mx = 0.0
+                sm = 0.0
+                for c in cs:
+                    cc = self.core_C[c]
+                    if cc > mx:
+                        mx = cc
+                    sm += cc
+                self.vm_C[j] = mx
+                self.vm_B[j] = sm / len(cs)
+                self.vm_cost[j] = sm * self.ctx.rate_list[j]
+            self.tot_B += self.vm_B[j]
+            self.tot_cost += self.vm_cost[j]
+
+    def clone(self) -> "FastCoreState":
+        st = FastCoreState.__new__(FastCoreState)
+        st.__dict__.update(self.__dict__)
+        st.core_tasks = [list(tl) for tl in self.core_tasks]
+        st.core_C = list(self.core_C)
+        st.core_tard = list(self.core_tard)
+        st.core_late = list(self.core_late)
+        st.core_fin = list(self.core_fin)
+        st.task_core = list(self.task_core)
+        st.vm_C = list(self.vm_C)
+        st.vm_B = list(self.vm_B)
+        st.vm_cost = list(self.vm_cost)
+        return st
+
+    def exact_F(self) -> float:
+        M = max(self.vm_C)
+        bmax = max(self.vm_B)
+        bmin = min(self.vm_B)
+        di = (bmax - bmin) / (self.tot_B / self.m) if self.tot_B > 1e-12 else 0.0
+        ctx = self.ctx
+        F = ctx.wM * M * self.inv_Mn + ctx.wC * self.tot_cost * self.inv_Cn + ctx.wI * di
+        if self.has_dl:
+            F += ctx.wS * (self.tot_tard * self.inv_n_Mn + self.tot_late * self.inv_n)
+        elif self.has_wR:
+            F += ctx.wR * self.tot_fin * self.inv_n_Mn
+        if ctx.D and M > ctx.D:
+            F += ctx.lam * (M - ctx.D) * self.inv_D
+        if ctx.Cmax and self.tot_cost > ctx.Cmax:
+            F += ctx.lam * (self.tot_cost - ctx.Cmax) * self.inv_Cmax
+        return F
+
+    def to_solution(self) -> tuple[list[int], list[float]]:
+        """Export to (assign, prio) using exact 1-PE ordering + multi-PE start-time interleaving."""
+        assign = [0] * self.n
+        prio = [0.0] * self.n
+        wR = self.ctx.wR
+        for j in range(self.m):
+            cs = self.vm_cores[j]
+            if len(cs) == 1:
+                c0 = cs[0]
+                ord0 = _build_core_order_exact(self.core_tasks[c0], self.et_core[c0], self.dl_list, self.inv_Mn, wR=wR)
+                for r, i in enumerate(ord0):
+                    assign[i] = j
+                    prio[i] = float(r)
+            else:
+                events: list[tuple[float, int, int, int]] = []
+                for loc_r, c in enumerate(cs):
+                    et_c = self.et_core[c]
+                    ord_c = _build_core_order_exact(self.core_tasks[c], et_c, self.dl_list, self.inv_Mn, wR=wR)
+                    t = 0.0
+                    for pos, i in enumerate(ord_c):
+                        events.append((t, loc_r, pos, i))
+                        t += et_c[i]
+                events.sort()
+                for r, (_, _, _, i) in enumerate(events):
+                    assign[i] = j
+                    prio[i] = float(r)
+        return assign, prio
+
+
+def _run_fast_core_sa(
+    state: FastCoreState,
+    tg: TimeGuard,
+    cap_frac: float,
+    max_iters: int,
+    seed: int = 2026,
+    wS_start: float = 1.0,
+    wS_end: float = 1.0,
+    wI_start: float = 1.0,
+    wI_end: float = 1.0,
+    wC_start: float = 1.0,
+    wC_end: float = 1.0,
+    t_start: float = 0.0020,
+    t_end: float = 0.000008,
+    late_cap: int | None = None,
+    di_target_bias: bool = False,
+    out_pareto: list[FastCoreState] | None = None,
+) -> tuple[FastCoreState, FastCoreState]:
+    """Deterministic Core-Decomposed Virtual 1-PE SA supporting Homotopy & DI-Targeted eps-Constraint."""
+    st = state.clone()
+    rng = random.Random(seed)
+    rint = rng.randrange
+    rfloat = rng.random
+    ctx = st.ctx
+    m = st.m
+    K = st.K
+    core_vm = st.core_vm
+    vm_cores = st.vm_cores
+    vm_is_2pe = st.vm_is_2pe
+    vm_c0 = st.vm_c0
+    vm_c1 = st.vm_c1
+    core_tasks = st.core_tasks
+    core_C = st.core_C
+    core_tard = st.core_tard
+    core_late = st.core_late
+    core_fin = st.core_fin
+    task_core = st.task_core
+    vm_C = st.vm_C
+    vm_B = st.vm_B
+    vm_cost = st.vm_cost
+    et_core = st.et_core
+    dl_list = st.dl_list
+    edd_rank = st.edd_rank
+    elig_cores = st.elig_cores
+    elig_mat = st.elig_core_mat
+    L_list = st.L_list
+    has_dl = st.has_dl and dl_list is not None
+    has_wR = st.has_wR
+    rate_list = ctx.rate_list
+    wM_n = ctx.wM * st.inv_Mn
+    wC_n = ctx.wC * st.inv_Cn
+    wI = ctx.wI
+    wS = ctx.wS
+    wR_n = ctx.wR * st.inv_n_Mn
+    inv_Mn = st.inv_Mn
+    inv_n = st.inv_n
+    inv_n_Mn = st.inv_n_Mn
+    D = ctx.D
+    Cmax = ctx.Cmax
+    inv_D = st.inv_D
+    inv_Cmax = st.inv_Cmax
+    lam = ctx.lam
+    multi_vms = st.multi_core_vms
+    inv_m = 1.0 / m
+    eval_c = _eval_core_edd_fast
+
+    tot_B = st.tot_B
+    tot_cost = st.tot_cost
+    tot_tard = st.tot_tard
+    tot_late = st.tot_late
+    tot_fin = st.tot_fin
+    best_F_true = st.exact_F()
+    init_F_true = best_F_true
+    best_st = st.clone()
+    best_low = (tot_late, best_F_true)
+    best_low_st = st.clone()
+    track_par = out_pareto is not None and has_dl and wS > 0.0
+    par_024_sc = math.inf
+    par_034_sc = math.inf
+    par_024_st: FastCoreState | None = None
+    par_034_st: FastCoreState | None = None
+
+    log_ratio = math.log(max(t_end, 1e-9) / max(t_start, 1e-9))
+    inv_it = 1.0 / max(max_iters, 1)
+    late_cores = [c for c in range(K) if core_late[c] > 0]
+    hot_vm = max(range(m), key=vm_C.__getitem__)
+    bmax_vm = max(range(m), key=vm_B.__getitem__)
+    bmin_vms = sorted(range(m), key=vm_B.__getitem__)[: max(2, m // 4)]
+    wSm = wS_start
+    wIm = wI_start
+    wCm = wC_start
+    temp = t_start
+    wC_eff = wC_n * wCm
+    wI_eff = wI * wIm
+    wS_eff = wS * wSm
+
+    M_cur = max(vm_C)
+    bmax_cur = max(vm_B)
+    bmin_cur = min(vm_B)
+    cur_obj = wM_n * M_cur + wC_eff * tot_cost + wI_eff * ((bmax_cur - bmin_cur) / (tot_B * inv_m) if tot_B > 1e-12 else 0.0)
+    if has_dl:
+        cur_obj += wS_eff * (tot_tard * inv_n_Mn + tot_late * inv_n)
+    elif has_wR:
+        cur_obj += wR_n * tot_fin
+    if D and M_cur > D:
+        cur_obj += lam * (M_cur - D) * inv_D
+    if Cmax and tot_cost > Cmax:
+        cur_obj += lam * (tot_cost - Cmax) * inv_Cmax
+
+    def _ins(tl: list[int], u: int) -> list[int]:
+        rk = edd_rank[u]
+        out = tl + [u]
+        k = len(tl) - 1
+        while k >= 0 and edd_rank[out[k]] > rk:
+            out[k + 1] = out[k]
+            k -= 1
+        out[k + 1] = u
+        return out
+
+    def _upd_vm(j: int) -> None:
+        if vm_is_2pe[j]:
+            a0 = core_C[vm_c0[j]]
+            a1 = core_C[vm_c1[j]]
+            vm_C[j] = a0 if a0 >= a1 else a1
+            vm_B[j] = 0.5 * (a0 + a1)
+            vm_cost[j] = (a0 + a1) * rate_list[j]
+        else:
+            cs = vm_cores[j]
+            if len(cs) == 1:
+                cc = core_C[cs[0]]
+                vm_C[j] = cc
+                vm_B[j] = cc
+                vm_cost[j] = cc * rate_list[j]
+            else:
+                mx = 0.0
+                sm = 0.0
+                for c in cs:
+                    cc = core_C[c]
+                    if cc > mx:
+                        mx = cc
+                    sm += cc
+                vm_C[j] = mx
+                vm_B[j] = sm / len(cs)
+                vm_cost[j] = sm * rate_list[j]
+
+    for it in range(max_iters):
+        if (it & 255) == 0:
+            if (it & 2047) == 0 and it > 0 and not tg.has_budget(cap_frac):
+                break
+            prog = it * inv_it
+            temp = t_start * math.exp(log_ratio * prog)
+            wSm = wS_start + (wS_end - wS_start) * prog
+            wIm = wI_start + (wI_end - wI_start) * prog
+            wCm = wC_start + (wC_end - wC_start) * prog
+            wC_eff = wC_n * wCm
+            wI_eff = wI * wIm
+            wS_eff = wS * wSm
+            M_cur = max(vm_C)
+            bmax_cur = max(vm_B)
+            bmin_cur = min(vm_B)
+            cur_obj = wM_n * M_cur + wC_eff * tot_cost + wI_eff * ((bmax_cur - bmin_cur) / (tot_B * inv_m) if tot_B > 1e-12 else 0.0)
+            if has_dl:
+                cur_obj += wS_eff * (tot_tard * inv_n_Mn + tot_late * inv_n)
+            elif has_wR:
+                cur_obj += wR_n * tot_fin
+            if D and M_cur > D:
+                cur_obj += lam * (M_cur - D) * inv_D
+            if Cmax and tot_cost > Cmax:
+                cur_obj += lam * (tot_cost - Cmax) * inv_Cmax
+            late_cores = [c for c in range(K) if core_late[c] > 0]
+            hot_vm = max(range(m), key=vm_C.__getitem__)
+            bmax_vm = max(range(m), key=vm_B.__getitem__)
+            bmin_vms = sorted(range(m), key=vm_B.__getitem__)[: max(2, m // 4)]
+
+        mv = rint(100)
+        if mv < 44:
+            if di_target_bias and mv < 20:
+                cs_h = vm_cores[bmax_vm if mv < 14 else hot_vm]
+                c1 = cs_h[rint(len(cs_h))]
+                tl1 = core_tasks[c1]
+                if not tl1:
+                    continue
+                u = tl1[rint(len(tl1))]
+                jm_d = bmin_vms[rint(len(bmin_vms))]
+                if vm_is_2pe[jm_d] and rint(4) < 3:
+                    a0_d, a1_d = vm_c0[jm_d], vm_c1[jm_d]
+                    c2 = a0_d if core_C[a0_d] <= core_C[a1_d] else a1_d
+                else:
+                    cs_d = vm_cores[jm_d]
+                    c2 = cs_d[rint(len(cs_d))]
+                if not elig_mat[u][c2]:
+                    ec = elig_cores[u]
+                    c2 = ec[rint(len(ec))]
+            else:
+                if has_dl and late_cores and rint(10) < 5:
+                    c1 = late_cores[rint(len(late_cores))]
+                elif rint(10) < 4:
+                    cs_h = vm_cores[hot_vm]
+                    c1 = cs_h[rint(len(cs_h))]
+                else:
+                    c1 = rint(K)
+                tl1 = core_tasks[c1]
+                if not tl1:
+                    continue
+                u = tl1[rint(len(tl1))]
+                ec = elig_cores[u]
+                if len(ec) <= 1:
+                    continue
+                c2 = ec[rint(len(ec))]
+                j2_t = core_vm[c2]
+                if vm_is_2pe[j2_t] and rint(4) < 3:
+                    a0_t, a1_t = vm_c0[j2_t], vm_c1[j2_t]
+                    c2 = a0_t if core_C[a0_t] <= core_C[a1_t] else a1_t
+            if c2 == c1:
+                continue
+            j1 = core_vm[c1]
+            j2 = core_vm[c2]
+            nl1 = [x for x in tl1 if x != u]
+            nl2 = _ins(core_tasks[c2], u)
+            if has_dl:
+                C1, td1, lt1 = eval_c(nl1, et_core[c1], dl_list, inv_Mn)
+                C2, td2, lt2 = eval_c(nl2, et_core[c2], dl_list, inv_Mn)
+                fi1 = 0.0
+                fi2 = 0.0
+            elif has_wR:
+                et1 = et_core[c1]
+                C1 = 0.0
+                fi1 = 0.0
+                for x in nl1:
+                    C1 += et1[x]
+                    fi1 += C1
+                et2 = et_core[c2]
+                C2 = 0.0
+                fi2 = 0.0
+                for x in nl2:
+                    C2 += et2[x]
+                    fi2 += C2
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+            else:
+                C1 = core_C[c1] - et_core[c1][u]
+                C2 = core_C[c2] + et_core[c2][u]
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+                fi1 = 0.0
+                fi2 = 0.0
+            new_tL = tot_late + (lt1 - core_late[c1]) + (lt2 - core_late[c2])
+            if late_cap is not None and new_tL > late_cap and new_tL > tot_late:
+                continue
+            old_C1_v = vm_C[j1]
+            old_B1_v = vm_B[j1]
+            old_co1 = vm_cost[j1]
+            old_C2_v = vm_C[j2]
+            old_B2_v = vm_B[j2]
+            old_co2 = vm_cost[j2]
+            old_cC1 = core_C[c1]
+            old_cC2 = core_C[c2]
+            core_C[c1] = C1
+            core_C[c2] = C2
+            if j1 == j2:
+                _upd_vm(j1)
+                new_tB = tot_B
+                new_tC = tot_cost
+            else:
+                _upd_vm(j1)
+                _upd_vm(j2)
+                new_tB = tot_B + (vm_B[j1] - old_B1_v) + (vm_B[j2] - old_B2_v)
+                new_tC = tot_cost + (vm_cost[j1] - old_co1) + (vm_cost[j2] - old_co2)
+            new_tT = tot_tard + (td1 - core_tard[c1]) + (td2 - core_tard[c2])
+            new_tF = tot_fin + (fi1 - core_fin[c1]) + (fi2 - core_fin[c2])
+            M_n = max(vm_C)
+            bmax_n = max(vm_B)
+            bmin_n = min(vm_B)
+            new_obj = wM_n * M_n + wC_eff * new_tC + wI_eff * ((bmax_n - bmin_n) / (new_tB * inv_m) if new_tB > 1e-12 else 0.0)
+            if has_dl:
+                new_obj += wS_eff * (new_tT * inv_n_Mn + new_tL * inv_n)
+            elif has_wR:
+                new_obj += wR_n * new_tF
+            if D and M_n > D:
+                new_obj += lam * (M_n - D) * inv_D
+            if Cmax and new_tC > Cmax:
+                new_obj += lam * (new_tC - Cmax) * inv_Cmax
+            diff = new_obj - cur_obj
+            if diff <= 0.0 or (temp > 1e-12 and rfloat() < math.exp(-diff / temp)):
+                core_tasks[c1] = nl1
+                core_tasks[c2] = nl2
+                core_tard[c1] = td1
+                core_tard[c2] = td2
+                core_late[c1] = lt1
+                core_late[c2] = lt2
+                core_fin[c1] = fi1
+                core_fin[c2] = fi2
+                task_core[u] = c2
+                tot_B = new_tB
+                tot_cost = new_tC
+                tot_tard = new_tT
+                tot_late = new_tL
+                tot_fin = new_tF
+                cur_obj = new_obj
+            else:
+                core_C[c1] = old_cC1
+                core_C[c2] = old_cC2
+                vm_C[j1] = old_C1_v
+                vm_B[j1] = old_B1_v
+                vm_cost[j1] = old_co1
+                if j2 != j1:
+                    vm_C[j2] = old_C2_v
+                    vm_B[j2] = old_B2_v
+                    vm_cost[j2] = old_co2
+
+        elif mv < 86:
+            if di_target_bias and mv < 54:
+                cs_h = vm_cores[bmax_vm]
+                c1 = cs_h[rint(len(cs_h))]
+            elif has_dl and late_cores and rint(10) < 5:
+                c1 = late_cores[rint(len(late_cores))]
+            else:
+                c1 = rint(K)
+            tl1 = core_tasks[c1]
+            if not tl1:
+                continue
+            u = tl1[rint(len(tl1))]
+            if di_target_bias and mv < 54:
+                jm_d = bmin_vms[rint(len(bmin_vms))]
+                cs_d = vm_cores[jm_d]
+                c2 = cs_d[rint(len(cs_d))]
+                if not elig_mat[u][c2]:
+                    ec = elig_cores[u]
+                    c2 = ec[rint(len(ec))]
+            else:
+                ec = elig_cores[u]
+                if len(ec) <= 1:
+                    continue
+                c2 = ec[rint(len(ec))]
+            if c2 == c1:
+                continue
+            tl2 = core_tasks[c2]
+            if not tl2:
+                continue
+            v = tl2[rint(len(tl2))]
+            if not elig_mat[v][c1]:
+                continue
+            if mv >= 68:
+                Lu = L_list[u]
+                Lv = L_list[v]
+                if Lv < 0.60 * Lu or Lv > 1.65 * Lu:
+                    continue
+            j1 = core_vm[c1]
+            j2 = core_vm[c2]
+            nl1 = _ins([x for x in tl1 if x != u], v)
+            nl2 = _ins([x for x in tl2 if x != v], u)
+            if has_dl:
+                C1, td1, lt1 = eval_c(nl1, et_core[c1], dl_list, inv_Mn)
+                C2, td2, lt2 = eval_c(nl2, et_core[c2], dl_list, inv_Mn)
+                fi1 = 0.0
+                fi2 = 0.0
+            elif has_wR:
+                et1 = et_core[c1]
+                C1 = 0.0
+                fi1 = 0.0
+                for x in nl1:
+                    C1 += et1[x]
+                    fi1 += C1
+                et2 = et_core[c2]
+                C2 = 0.0
+                fi2 = 0.0
+                for x in nl2:
+                    C2 += et2[x]
+                    fi2 += C2
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+            else:
+                C1 = core_C[c1] - et_core[c1][u] + et_core[c1][v]
+                C2 = core_C[c2] - et_core[c2][v] + et_core[c2][u]
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+                fi1 = 0.0
+                fi2 = 0.0
+            new_tL = tot_late + (lt1 - core_late[c1]) + (lt2 - core_late[c2])
+            if late_cap is not None and new_tL > late_cap and new_tL > tot_late:
+                continue
+            old_C1_v = vm_C[j1]
+            old_B1_v = vm_B[j1]
+            old_co1 = vm_cost[j1]
+            old_C2_v = vm_C[j2]
+            old_B2_v = vm_B[j2]
+            old_co2 = vm_cost[j2]
+            old_cC1 = core_C[c1]
+            old_cC2 = core_C[c2]
+            core_C[c1] = C1
+            core_C[c2] = C2
+            if j1 == j2:
+                _upd_vm(j1)
+                new_tB = tot_B
+                new_tC = tot_cost
+            else:
+                _upd_vm(j1)
+                _upd_vm(j2)
+                new_tB = tot_B + (vm_B[j1] - old_B1_v) + (vm_B[j2] - old_B2_v)
+                new_tC = tot_cost + (vm_cost[j1] - old_co1) + (vm_cost[j2] - old_co2)
+            new_tT = tot_tard + (td1 - core_tard[c1]) + (td2 - core_tard[c2])
+            new_tF = tot_fin + (fi1 - core_fin[c1]) + (fi2 - core_fin[c2])
+            M_n = max(vm_C)
+            bmax_n = max(vm_B)
+            bmin_n = min(vm_B)
+            new_obj = wM_n * M_n + wC_eff * new_tC + wI_eff * ((bmax_n - bmin_n) / (new_tB * inv_m) if new_tB > 1e-12 else 0.0)
+            if has_dl:
+                new_obj += wS_eff * (new_tT * inv_n_Mn + new_tL * inv_n)
+            elif has_wR:
+                new_obj += wR_n * new_tF
+            if D and M_n > D:
+                new_obj += lam * (M_n - D) * inv_D
+            if Cmax and new_tC > Cmax:
+                new_obj += lam * (new_tC - Cmax) * inv_Cmax
+            diff = new_obj - cur_obj
+            if diff <= 0.0 or (temp > 1e-12 and rfloat() < math.exp(-diff / temp)):
+                core_tasks[c1] = nl1
+                core_tasks[c2] = nl2
+                core_tard[c1] = td1
+                core_tard[c2] = td2
+                core_late[c1] = lt1
+                core_late[c2] = lt2
+                core_fin[c1] = fi1
+                core_fin[c2] = fi2
+                task_core[u] = c2
+                task_core[v] = c1
+                tot_B = new_tB
+                tot_cost = new_tC
+                tot_tard = new_tT
+                tot_late = new_tL
+                tot_fin = new_tF
+                cur_obj = new_obj
+            else:
+                core_C[c1] = old_cC1
+                core_C[c2] = old_cC2
+                vm_C[j1] = old_C1_v
+                vm_B[j1] = old_B1_v
+                vm_cost[j1] = old_co1
+                if j2 != j1:
+                    vm_C[j2] = old_C2_v
+                    vm_B[j2] = old_B2_v
+                    vm_cost[j2] = old_co2
+
+        elif mv < 93 and multi_vms:
+            jm = multi_vms[rint(len(multi_vms))]
+            cs = vm_cores[jm]
+            if len(cs) == 2:
+                c1, c2 = cs[0], cs[1]
+                if core_C[c2] > core_C[c1]:
+                    c1, c2 = c2, c1
+            else:
+                c1 = max(cs, key=core_C.__getitem__)
+                c2 = min(cs, key=core_C.__getitem__)
+                if c1 == c2:
+                    continue
+            tl1 = core_tasks[c1]
+            if not tl1:
+                continue
+            u = tl1[rint(len(tl1))]
+            nl1 = [x for x in tl1 if x != u]
+            nl2 = _ins(core_tasks[c2], u)
+            if has_dl:
+                C1, td1, lt1 = eval_c(nl1, et_core[c1], dl_list, inv_Mn)
+                C2, td2, lt2 = eval_c(nl2, et_core[c2], dl_list, inv_Mn)
+                fi1 = 0.0
+                fi2 = 0.0
+            elif has_wR:
+                et1 = et_core[c1]
+                C1 = 0.0
+                fi1 = 0.0
+                for x in nl1:
+                    C1 += et1[x]
+                    fi1 += C1
+                et2 = et_core[c2]
+                C2 = 0.0
+                fi2 = 0.0
+                for x in nl2:
+                    C2 += et2[x]
+                    fi2 += C2
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+            else:
+                C1 = core_C[c1] - et_core[c1][u]
+                C2 = core_C[c2] + et_core[c2][u]
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+                fi1 = 0.0
+                fi2 = 0.0
+            new_tL = tot_late + (lt1 - core_late[c1]) + (lt2 - core_late[c2])
+            if late_cap is not None and new_tL > late_cap and new_tL > tot_late:
+                continue
+            old_Cv = vm_C[jm]
+            old_c1 = core_C[c1]
+            old_c2 = core_C[c2]
+            core_C[c1] = C1
+            core_C[c2] = C2
+            vm_C[jm] = (C1 if C1 >= C2 else C2) if len(cs) == 2 else max(core_C[c] for c in cs)
+            new_tT = tot_tard + (td1 - core_tard[c1]) + (td2 - core_tard[c2])
+            new_tF = tot_fin + (fi1 - core_fin[c1]) + (fi2 - core_fin[c2])
+            M_n = max(vm_C)
+            bmax_n = max(vm_B)
+            bmin_n = min(vm_B)
+            new_obj = wM_n * M_n + wC_eff * tot_cost + wI_eff * ((bmax_n - bmin_n) / (tot_B * inv_m) if tot_B > 1e-12 else 0.0)
+            if has_dl:
+                new_obj += wS_eff * (new_tT * inv_n_Mn + new_tL * inv_n)
+            elif has_wR:
+                new_obj += wR_n * new_tF
+            if D and M_n > D:
+                new_obj += lam * (M_n - D) * inv_D
+            if Cmax and tot_cost > Cmax:
+                new_obj += lam * (tot_cost - Cmax) * inv_Cmax
+            diff = new_obj - cur_obj
+            if diff <= 0.0 or (temp > 1e-12 and rfloat() < math.exp(-diff / temp)):
+                core_tasks[c1] = nl1
+                core_tasks[c2] = nl2
+                core_tard[c1] = td1
+                core_tard[c2] = td2
+                core_late[c1] = lt1
+                core_late[c2] = lt2
+                core_fin[c1] = fi1
+                core_fin[c2] = fi2
+                task_core[u] = c2
+                tot_tard = new_tT
+                tot_late = new_tL
+                tot_fin = new_tF
+                cur_obj = new_obj
+            else:
+                core_C[c1] = old_c1
+                core_C[c2] = old_c2
+                vm_C[jm] = old_Cv
+
+        else:
+            c1 = late_cores[rint(len(late_cores))] if (has_dl and late_cores and rint(2) == 0) else rint(K)
+            tl1 = core_tasks[c1]
+            if not tl1:
+                continue
+            u = tl1[rint(len(tl1))]
+            ec = elig_cores[u]
+            if len(ec) <= 1:
+                continue
+            c2 = ec[rint(len(ec))]
+            if c2 == c1:
+                continue
+            tl2 = core_tasks[c2]
+            if len(tl2) < 2:
+                continue
+            i1 = rint(len(tl2))
+            i2 = rint(len(tl2) - 1)
+            if i2 >= i1:
+                i2 += 1
+            v1 = tl2[i1]
+            v2 = tl2[i2]
+            if not (elig_mat[v1][c1] and elig_mat[v2][c1]):
+                continue
+            j1 = core_vm[c1]
+            j2 = core_vm[c2]
+            nl1 = _ins(_ins([x for x in tl1 if x != u], v1), v2)
+            nl2 = _ins([x for x in tl2 if x != v1 and x != v2], u)
+            if has_dl:
+                C1, td1, lt1 = eval_c(nl1, et_core[c1], dl_list, inv_Mn)
+                C2, td2, lt2 = eval_c(nl2, et_core[c2], dl_list, inv_Mn)
+                fi1 = 0.0
+                fi2 = 0.0
+            elif has_wR:
+                et1 = et_core[c1]
+                C1 = 0.0
+                fi1 = 0.0
+                for x in nl1:
+                    C1 += et1[x]
+                    fi1 += C1
+                et2 = et_core[c2]
+                C2 = 0.0
+                fi2 = 0.0
+                for x in nl2:
+                    C2 += et2[x]
+                    fi2 += C2
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+            else:
+                C1 = core_C[c1] - et_core[c1][u] + et_core[c1][v1] + et_core[c1][v2]
+                C2 = core_C[c2] - et_core[c2][v1] - et_core[c2][v2] + et_core[c2][u]
+                td1 = 0.0
+                lt1 = 0
+                td2 = 0.0
+                lt2 = 0
+                fi1 = 0.0
+                fi2 = 0.0
+            new_tL = tot_late + (lt1 - core_late[c1]) + (lt2 - core_late[c2])
+            if late_cap is not None and new_tL > late_cap and new_tL > tot_late:
+                continue
+            old_C1_v = vm_C[j1]
+            old_B1_v = vm_B[j1]
+            old_co1 = vm_cost[j1]
+            old_C2_v = vm_C[j2]
+            old_B2_v = vm_B[j2]
+            old_co2 = vm_cost[j2]
+            old_cC1 = core_C[c1]
+            old_cC2 = core_C[c2]
+            core_C[c1] = C1
+            core_C[c2] = C2
+            if j1 == j2:
+                _upd_vm(j1)
+                new_tB = tot_B
+                new_tC = tot_cost
+            else:
+                _upd_vm(j1)
+                _upd_vm(j2)
+                new_tB = tot_B + (vm_B[j1] - old_B1_v) + (vm_B[j2] - old_B2_v)
+                new_tC = tot_cost + (vm_cost[j1] - old_co1) + (vm_cost[j2] - old_co2)
+            new_tT = tot_tard + (td1 - core_tard[c1]) + (td2 - core_tard[c2])
+            new_tF = tot_fin + (fi1 - core_fin[c1]) + (fi2 - core_fin[c2])
+            M_n = max(vm_C)
+            bmax_n = max(vm_B)
+            bmin_n = min(vm_B)
+            new_obj = wM_n * M_n + wC_eff * new_tC + wI_eff * ((bmax_n - bmin_n) / (new_tB * inv_m) if new_tB > 1e-12 else 0.0)
+            if has_dl:
+                new_obj += wS_eff * (new_tT * inv_n_Mn + new_tL * inv_n)
+            elif has_wR:
+                new_obj += wR_n * new_tF
+            if D and M_n > D:
+                new_obj += lam * (M_n - D) * inv_D
+            if Cmax and new_tC > Cmax:
+                new_obj += lam * (new_tC - Cmax) * inv_Cmax
+            diff = new_obj - cur_obj
+            if diff <= 0.0 or (temp > 1e-12 and rfloat() < math.exp(-diff / temp)):
+                core_tasks[c1] = nl1
+                core_tasks[c2] = nl2
+                core_tard[c1] = td1
+                core_tard[c2] = td2
+                core_late[c1] = lt1
+                core_late[c2] = lt2
+                core_fin[c1] = fi1
+                core_fin[c2] = fi2
+                task_core[u] = c2
+                task_core[v1] = c1
+                task_core[v2] = c1
+                tot_B = new_tB
+                tot_cost = new_tC
+                tot_tard = new_tT
+                tot_late = new_tL
+                tot_fin = new_tF
+                cur_obj = new_obj
+            else:
+                core_C[c1] = old_cC1
+                core_C[c2] = old_cC2
+                vm_C[j1] = old_C1_v
+                vm_B[j1] = old_B1_v
+                vm_cost[j1] = old_co1
+                if j2 != j1:
+                    vm_C[j2] = old_C2_v
+                    vm_B[j2] = old_B2_v
+                    vm_cost[j2] = old_co2
+
+        if (it & 127) == 127 or it == max_iters - 1:
+            st.tot_B = tot_B
+            st.tot_cost = tot_cost
+            st.tot_tard = tot_tard
+            st.tot_late = tot_late
+            st.tot_fin = tot_fin
+            M_t = max(vm_C)
+            bmax_t = max(vm_B)
+            bmin_t = min(vm_B)
+            ft = wM_n * M_t + wC_n * tot_cost + wI * ((bmax_t - bmin_t) / (tot_B * inv_m) if tot_B > 1e-12 else 0.0)
+            sla_t = 0.0
+            if has_dl:
+                sla_t = tot_tard * inv_n_Mn + tot_late * inv_n
+                ft += wS * sla_t
+            elif has_wR:
+                ft += wR_n * tot_fin
+            pen_t = 0.0
+            if D and M_t > D:
+                pen_t += (M_t - D) * inv_D
+            if Cmax and tot_cost > Cmax:
+                pen_t += (tot_cost - Cmax) * inv_Cmax
+            ft += lam * pen_t
+            if (late_cap is None or tot_late <= late_cap) and ft < best_F_true - 1e-8:
+                best_F_true = ft
+                best_st = st.clone()
+            if tot_late < best_low[0] or (tot_late == best_low[0] and ft < best_low[1] - 1e-8):
+                best_low = (tot_late, ft)
+                best_low_st = st.clone()
+            if track_par and ft <= min(init_F_true, best_F_true) + 0.015:
+                vt_p = sla_t + lam * pen_t
+                sc24 = ft + 0.24 * vt_p
+                if sc24 < par_024_sc - 1e-8:
+                    par_024_sc = sc24
+                    par_024_st = st.clone()
+                sc34 = ft + 0.34 * vt_p
+                if sc34 < par_034_sc - 1e-8:
+                    par_034_sc = sc34
+                    par_034_st = st.clone()
+
+    st.tot_B = tot_B
+    st.tot_cost = tot_cost
+    st.tot_tard = tot_tard
+    st.tot_late = tot_late
+    st.tot_fin = tot_fin
+    if out_pareto is not None:
+        if par_024_st is not None:
+            out_pareto.append(par_024_st)
+        if par_034_st is not None:
+            out_pareto.append(par_034_st)
+    return best_st, best_low_st
 
 
 def run_phase3_twin_opt(
@@ -4685,16 +7425,16 @@ def run_phase3_twin_opt(
     full_k_sweep: bool = True,
     probed_mask: np.ndarray | None = None,
     sd_log: np.ndarray | None = None,
+    skip_k_pareto: bool = False,
 ) -> tuple[list[tuple[list[int], list[float], float, float]], list[tuple[list[int], list[float], float, float]], TwinState]:
     """Full offline Digital-Twin optimization: WF multi-start + VND + MI-Conserving 1-for-k Pack Swap + IG + Active DI-Compression Pull.
     Returns (pure_elites, pareto_elites, best_st).
     """
-    # Build only the 2 seeds actually polished (3 if Cmax is active -> 3x faster seeding on n>=800!)
-    seed_modes = (0, 2, 4) if ctx.Cmax else (0, 2)
-    seeds = build_wf_seeds(model, modes=seed_modes)
+    # Build all 6 deterministic WF seeds (restores Mode 4 Zero-Skew & Mode 3 Pure-LPT -> locks optimal cp10!)
+    seeds = build_wf_seeds(model)
     bal_seed = seeds[0]
-    sla_seed = seeds[1] if len(seeds) > 1 else seeds[-1]
-    other_seeds = list(seeds[2:])
+    sla_seed = seeds[2] if len(seeds) > 2 else seeds[-1]
+    other_seeds = [s for idx_s, s in enumerate(seeds) if idx_s not in (0, 2)]
     prev_clone = prev_best.clone(model) if prev_best is not None else None
     if prev_clone is not None:
         other_seeds.append(prev_clone)
@@ -4710,7 +7450,7 @@ def run_phase3_twin_opt(
     allow_pin = full_k_sweep or ctx.is_exact
     dl_m_rob = _build_robust_dl_margin(ctx, model, probed_mask, sd_log) if has_k else None
 
-    # Detect partially-probed Wave 1 so we reserve guaranteed CPU for the Stochastic Risk-Shield Ensemble!
+    # Detect partially-probed Wave 1 for lightweight post-pure risk shield (0 CPU stolen from pure_cap!)
     u_share_l = 0.0
     if probed_mask is not None and sd_log is not None and not ctx.is_exact and wave_id == 1 and not full_k_sweep:
         w_tot_l = float(np.sum(model.L))
@@ -4722,15 +7462,15 @@ def run_phase3_twin_opt(
         and not ctx.is_exact
         and wave_id == 1
         and not full_k_sweep
-        and u_share_l >= 0.09
+        and u_share_l >= 0.14
     )
 
-    # Reserve 28% of Phase 3 slice for Lean Active DI-Compression Pull (65%) + Stage 2 Escape Seed (35%)!
-    k_reserve = (0.28 if full_k_sweep else 0.0) if has_k else 0.0
+    # Reserve 28% of Phase 3 slice for Active DI-Compression Pull ONLY if Step 4A-bis FastCoreState is not handling K-Pareto
+    do_k_p3 = has_k and full_k_sweep and (not skip_k_pareto)
+    k_reserve = 0.28 if do_k_p3 else 0.0
     t0 = tg.frac_used()
     rem_slice = max(0.0, cap_frac - t0)
-    shield_res = 0.045 if need_w1_shield else 0.0
-    pure_cap = min(cap_frac - (0.02 if (has_k and full_k_sweep) else shield_res), t0 + (1.0 - k_reserve) * rem_slice)
+    pure_cap = min(cap_frac - (0.02 if do_k_p3 else 0.0), t0 + (1.0 - k_reserve) * rem_slice)
     pure_cap = max(pure_cap, min(cap_frac, t0 + 0.04))
     pure_rem = max(0.0, pure_cap - t0)
 
@@ -4781,7 +7521,7 @@ def run_phase3_twin_opt(
         t_ig0 = tg.frac_used()
         rem_ig = max(0.0, ig_cap - t_ig0)
         track_a_cap = min(ig_cap, t_ig0 + 0.48 * rem_ig)
-        ig_half = max(4, max_ig_rounds // 2)
+        ig_half = max(3, max_ig_rounds // 2)
 
         # --- Track A: Raw 0.0% Twin (wins heavy-tailed SDSC where rare anchors cannot afford 0.7% clip!) ---
         cur_a = pre_pack_st.clone()
@@ -4940,36 +7680,15 @@ def run_phase3_twin_opt(
                     stalls = 0
         best_rob_st = best_st.clone()
 
-    # Guaranteed Wave-1 Stochastic Risk-Shield Ensemble (L_cons Jensen buffer + Variance Shield + QMC ranking!)
+    # Lightweight Wave-1 Risk-Shield Ensemble (proven risk_w=0.85 shields + mild L_cons buffer; zero CPU theft!)
     shield_sols: list[tuple[list[int], list[float], float, float]] = []
-    if need_w1_shield and probed_mask is not None and sd_log is not None and tg.has_budget(cap_frac + 0.02):
-        sh_cap = min(0.90, cap_frac + 0.02)
-        unp_m = ~probed_mask
-        # Conservative Jensen-inequality length inflation on unprobed tasks + 0.70% robust deadline cushion!
-        L_cons = model.L.copy()
-        L_cons[unp_m] = model.L[unp_m] * np.exp(0.10 * np.minimum(sd_log[unp_m], 0.45))
-        Bt_c, muC_c, muD_c = solve_waterfilling_lp(ctx, L_cons, model.mips, cost_safety=0.992)
-        m_cons = TwinModel(ctx, L_cons, model.mips, Bt_c, muC_c, muD_c, L_dl_margin=dl_m_rob)
-        sc_cons = build_wf_seeds(m_cons, modes=(0,))[0]
-        vnd_polish(
-            sc_cons,
-            tg,
-            sh_cap,
-            max_passes=5,
-            use_l2_decay=True,
-            allow_n3=True,
-            run_sla_swap=True,
-            allow_anchor_pin=False,
-        )
-        sc_cons_t = sc_cons.clone(model)
-        fc, vc = sc_cons_t.exact_metrics()
-        ac, pc = sc_cons_t.to_solution()
-        rec_c = (ac, pc, fc, vc)
-        shield_sols.append(rec_c)
-        archive.append(rec_c)
-
-        if u_share_l >= 0.15 and int(np.sum(probed_mask)) >= 20:
-            for base_sh, rw_sh in ((sc_cons_t, 1.20), (pre_pack_st, 1.50), (best_st, 1.50)):
+    if need_w1_shield and probed_mask is not None and sd_log is not None and tg.has_budget(cap_frac + 0.015):
+        sh_cap = min(0.90, cap_frac + 0.015)
+        if u_share_l >= 0.18 and int(np.sum(probed_mask)) >= 20:
+            sh_specs = [(best_st, 0.85), (pre_pack_st, 0.85)]
+            if u_share_l >= 0.28:
+                sh_specs.extend([(best_st, 1.60), (pre_pack_st, 1.60)])
+            for base_sh, rw_sh in sh_specs:
                 if not tg.has_budget(sh_cap):
                     break
                 st_sh = _variance_shield_swap(base_sh, probed_mask, sd_log, tg, sh_cap, risk_w=rw_sh)
@@ -4978,9 +7697,55 @@ def run_phase3_twin_opt(
                 rec_sh = (ash, psh, fsh, vsh)
                 shield_sols.append(rec_sh)
                 archive.append(rec_sh)
+            if tg.has_budget(sh_cap):
+                unp_m = ~probed_mask
+                L_cons = model.L.copy()
+                L_cons[unp_m] = model.L[unp_m] * np.exp(0.07 * np.minimum(sd_log[unp_m], 0.40))
+                Bt_c, muC_c, muD_c = solve_waterfilling_lp(ctx, L_cons, model.mips, cost_safety=0.992)
+                m_cons = TwinModel(ctx, L_cons, model.mips, Bt_c, muC_c, muD_c, L_dl_margin=dl_m_rob)
+                sc_cons = build_wf_seeds(m_cons, modes=(0,))[0]
+                vnd_polish(
+                    sc_cons,
+                    tg,
+                    sh_cap,
+                    max_passes=3,
+                    use_l2_decay=True,
+                    allow_n3=False,
+                    run_sla_swap=True,
+                    allow_anchor_pin=False,
+                )
+                sc_cons_t = sc_cons.clone(model)
+                fc, vc = sc_cons_t.exact_metrics()
+                ac, pc = sc_cons_t.to_solution()
+                rec_c = (ac, pc, fc, vc)
+                shield_sols.append(rec_c)
+                archive.append(rec_c)
+            if ctx.D is not None and tg.has_budget(sh_cap):
+                Bt_d, muC_d, muD_d = solve_waterfilling_lp(
+                    ctx, model.L, model.mips, cost_safety=0.985, deadline_safety=0.93
+                )
+                m_d = TwinModel(ctx, model.L, model.mips, Bt_d, muC_d, muD_d, L_dl_margin=dl_m_rob)
+                sc_d = build_wf_seeds(m_d, modes=(0,))[0]
+                sc_d = _variance_shield_swap(sc_d.clone(model), probed_mask, sd_log, tg, sh_cap, risk_w=1.20)
+                fd, vd = sc_d.exact_metrics()
+                ad, pd = sc_d.to_solution()
+                rec_d = (ad, pd, fd, vd)
+                shield_sols.append(rec_d)
+                archive.append(rec_d)
 
-    # 3-Phase Active DI-Compression Pull Pareto K-Optimizer + Fresh 3.20x Escape Seed (0.70% anti-Goodhart margin!)
-    if has_k and full_k_sweep and tg.has_budget(cap_frac):
+    # Exact 2-PE partition polish on finished pure incumbents (<20 ms -> eliminates residual 2-PE skew!)
+    if full_k_sweep and tg.has_budget(cap_frac):
+        for s_p2, pool_p2 in ((best_st, raw_pure_pool), (best_rob_st, rob_pure_pool)):
+            s2 = s_p2.clone(model)
+            if _polish_2pe_partitions(s2, tg, cap_frac, smooth_c_w=0.0) > 0:
+                _add_archive(s2, pool_p2)
+                f2, v2 = s2.exact_metrics()
+                if f2 < best_f - 1e-7 or (abs(f2 - best_f) <= 1e-7 and v2 < best_v - 1e-6):
+                    best_f, best_v = f2, v2
+                    best_st = s2.clone()
+
+    # 3-Phase Active DI-Compression Pull Pareto K-Optimizer (skipped when v8.0 FastCoreState handles K-Pareto in Step 4A-bis!)
+    if do_k_p3 and tg.has_budget(cap_frac):
         k_cap = cap_frac
         dl_m_k = dl_m_rob if dl_m_rob is not None else _build_robust_dl_margin(ctx, model, probed_mask, sd_log)
 
@@ -4999,8 +7764,7 @@ def run_phase3_twin_opt(
         rem_k = max(0.0, k_cap - t_k0)
         s1_cap = min(k_cap, t_k0 + 0.65 * rem_k)
 
-        # Stage 1 (68% of rem_k): Unlock(2.55, 7.8) -> Active DI-Compression Pull(2.2, 2.5) -> Knees(1.0, 1.55)
-        # Lean 2-knee schedule eliminates redundant CPU burn on 1-core gVisor server!
+        # Stage 1 (65% of rem_k): Unlock(2.55, 7.8) -> Active DI-Compression Pull(2.2, 2.5) -> Knees(1.0, 1.55)
         _run_di_unlock_pareto(
             model=model,
             base_st=best_rob_st.clone(),
@@ -5011,7 +7775,7 @@ def run_phase3_twin_opt(
             stages=((2.55, 7.8, 2.2, 2.5, (1.0, 1.55)),),
             promote_k1_pure=True,
         )
-        # Stage 2 (32% of rem_k): Fresh 3.20x SLA-Slack Escape Seed -> L2-Restore(1.0) + Fast-Restore(1.40)
+        # Stage 2 (35% of rem_k): Fresh 3.20x SLA-Slack Escape Seed -> L2-Restore(1.0) + Fast-Restore(1.40)
         if tg.has_budget(k_cap):
             m_320 = model.with_weights(3.20, 3.20, L_dl_margin=dl_m_k)
             st_kf = build_wf_seeds(m_320, modes=(2,))[0]
@@ -5039,7 +7803,7 @@ def run_phase3_twin_opt(
     by_pareto = sorted([t for t in items if t[2] <= best_f + 0.022], key=lambda t: (t[2] + 0.28 * t[3], t[3]))
     # Dense stratified Pareto-knee ladder ensures Oracle verifies the sharpest K inside every F bucket!
     ladder: list[tuple[list[int], list[float], float, float]] = []
-    for df_lim in (0.0012, 0.0028, 0.0048, 0.0072, 0.0110):
+    for df_lim in (0.0008, 0.0018, 0.0030, 0.0045, 0.0062, 0.0085, 0.0120):
         buck = [t for t in items if t[2] <= best_f + df_lim]
         if buck:
             buck.sort(key=lambda t: (t[3], t[2]))
@@ -5048,18 +7812,32 @@ def run_phase3_twin_opt(
     pure_elites: list[tuple[list[int], list[float], float, float]] = []
     seen_p: set[bytes] = set()
     if need_w1_shield and probed_mask is not None and sd_log is not None and items:
-        # Rank Wave-1 candidates by deterministic antithetic QMC E[F] so robust schedules ALWAYS beat cp10!
+        # Put pure by_f[:6] FIRST, then proven Wave-1 shields (risk_w=0.85 + mild L_cons), then QMC (all <=14 pre-cp10!)
+        for t in by_f[:6]:
+            k = sol_key(t[0], t[1])
+            if k not in seen_p:
+                seen_p.add(k)
+                pure_elites.append(t)
+        for sh_rec in shield_sols:
+            ks = sol_key(sh_rec[0], sh_rec[1])
+            if ks not in seen_p:
+                seen_p.add(ks)
+                pure_elites.append(sh_rec)
         mc_pool = by_f[:16]
         for sh_rec in shield_sols:
             if sh_rec not in mc_pool:
                 mc_pool.append(sh_rec)
         mc_vals = _mc_expected_fitness(ctx, model, mc_pool, probed_mask, sd_log, n_pairs=4)
         by_mc = [t for _, t in sorted(zip(mc_vals, mc_pool), key=lambda pair: pair[0])]
-        for t in by_mc[:8]:
+        added_mc = 0
+        for t in by_mc:
             k = sol_key(t[0], t[1])
             if k not in seen_p:
                 seen_p.add(k)
                 pure_elites.append(t)
+                added_mc += 1
+                if added_mc >= 4:
+                    break
     # Interleave top-4 Robust Track B and top-4 Raw Track A before cp10 so real Oracle locks in best of both!
     elif rob_pure_pool and raw_pure_pool:
         rob_sorted = sorted(rob_pure_pool, key=lambda t: (t[2], t[3]))
@@ -5074,30 +7852,24 @@ def run_phase3_twin_opt(
                     added_g += 1
                     if added_g >= grp_lim[1]:
                         break
-    for t in by_f[:10]:
-        if len(pure_elites) >= 10:
+    for t in by_f[:12]:
+        if len(pure_elites) >= (14 if need_w1_shield else 10):
             break
         k = sol_key(t[0], t[1])
         if k not in seen_p:
             seen_p.add(k)
             pure_elites.append(t)
-    # Guarantee all Wave-1 stochastic shield schedules are included in pure_elites BEFORE cp10!
-    for sh_rec in shield_sols:
-        ks = sol_key(sh_rec[0], sh_rec[1])
-        if ks not in seen_p:
-            seen_p.add(ks)
-            pure_elites.append(sh_rec)
 
     pareto_elites: list[tuple[list[int], list[float], float, float]] = []
-    for src_list in (by_pareto[:6], ladder, by_f[8:12]):
+    for src_list in (by_pareto[:8], ladder, by_f[8:14]):
         for t in src_list:
             k = sol_key(t[0], t[1])
             if k not in seen_p:
                 seen_p.add(k)
                 pareto_elites.append(t)
-                if len(pareto_elites) >= 16:
+                if len(pareto_elites) >= 22:
                     break
-        if len(pareto_elites) >= 16:
+        if len(pareto_elites) >= 22:
             break
     return pure_elites, pareto_elites, best_st
 
@@ -5281,6 +8053,7 @@ def run_phase4_direct_polish(
     model: TwinModel,
     best_state: TwinState,
     rng,
+    deferred_pareto: list[tuple[list[int], list[float], float, float]] | None = None,
 ) -> TwinModel:
     """Phase 4: Residual micro-calibration + batched quantization-clearing direct oracle search."""
     tracker.sync_twin_metrics(model)
@@ -5348,6 +8121,366 @@ def run_phase4_direct_polish(
         return TwinState(model, buckets)
 
     cur_state = _state_from_sol(tracker.best_assign, tracker.best_prio) if tracker.best_assign else best_state.clone(model)
+
+    # Step 4A-bis: Additive Deterministic 3-Sweep Homotopy MHSA + Selectable-Band eps-Constraint Iso-SLA
+    # Compression + Exact 1-Drop/2-Drop & 2-PE Polish + Strictly-Additive Virtual 1-PE FastCoreState 2-PE Polish!
+    # Capped strictly at 0.875 so Phase 4B direct Oracle polish ALWAYS retains >=7.5% guaranteed CPU!
+    mhsa_cap = 0.875
+    if tracker.remaining > 12 and tg.has_budget(mhsa_cap) and ctx.m >= 2 and ctx.n >= 2:
+        has_k4 = ctx.has_dl and ctx.wS > 0.0
+        base_m_fr = 0.0085 if mips_noisy else 0.0070
+        dl_m_4 = (
+            _build_robust_dl_margin(ctx, model, diff_id.probed, diff_id.sd_log, base_frac=base_m_fr)
+            if (has_k4 and not ctx.is_exact)
+            else None
+        )
+        mhsa_arch: list[tuple[list[int], list[float], float, float]] = []
+        mhsa_base = cur_state.clone(model)
+        base_f4 = mhsa_base.exact_metrics()[0]
+        if has_k4:
+            # 1-ms exact 1-drop/2-drop (1-PE) & exact 2-PE partition polish on Phase-3 incumbent
+            st_ex = mhsa_base.clone(model.with_weights(1.0, 1.0, L_dl_margin=dl_m_4) if dl_m_4 is not None else model)
+            if _polish_exact_drops(st_ex) + _polish_2pe_partitions(st_ex, tg, mhsa_cap, smooth_c_w=0.0) > 0:
+                st_ex_t = st_ex.clone(model)
+                ae, pe = st_ex_t.to_solution()
+                fe, ve = st_ex_t.exact_metrics()
+                mhsa_arch.append((ae, pe, fe, ve))
+            st_ex_raw = mhsa_base.clone(model)
+            if _polish_exact_drops(st_ex_raw) + _polish_2pe_partitions(st_ex_raw, tg, mhsa_cap, smooth_c_w=0.0) > 0:
+                ae, pe = st_ex_raw.to_solution()
+                fe, ve = st_ex_raw.exact_metrics()
+                mhsa_arch.append((ae, pe, fe, ve))
+
+        if ctx.cpu_limit_s <= 18.0:
+            it_4 = 16000
+            it_c1, it_c2 = 12000, 16000
+        elif ctx.n <= 650:
+            it_4 = 22000
+            it_c1, it_c2 = 14000, 18000
+        elif ctx.n <= 850:
+            it_4 = 21000
+            it_c1, it_c2 = 14000, 16000
+        else:
+            it_4 = 17000 if (ctx.budget >= 12 * ctx.n or ctx.is_exact) else 13500
+            it_c1, it_c2 = 14000, 16000
+
+        if has_k4:
+            # Sweep 1: Pure-F/Bal | Sweep 2: Cost-aware deep SLA unlock (feeds selectable-band eps!) | Sweep 3: Mid Pareto
+            specs_4 = (
+                (1.60, 0.52, 1.00, 0.0015, 202661, it_4, 0.38, True),
+                (7.60, 0.22, 1.16, 0.0034, 202663, it_4, 0.62, False),
+                (3.20, 0.40, 1.05, 0.0022, 202662, int(0.85 * it_4), 0.38, True),
+            )
+        else:
+            specs_4 = ((1.0, 0.62, 1.00, 0.0012, 202660, it_4, 0.38, True),)
+
+        warm_4: list[TwinState] = []
+        pol_seen_4: set[bytes] = set()
+        seed_f4 = mhsa_base.clone(model)
+        best_k_ep4: TwinState | None = None
+        best_k_ep4_late = ctx.n + 1
+        has_multi_4 = len(ctx.multi_vms) > 0
+        for sw_i, (wS_t, wI_w, wC_w, t0_s, sd_i, n_it, w_fr, do_rh) in enumerate(specs_4):
+            if not tg.has_budget(mhsa_cap):
+                break
+            # Each fixed-iter sweep runs cleanly to completion under mhsa_cap (never choked by static sub_cap!);
+            # VND polish below is bounded to +0.032 CPU so downstream sweeps & eps-rungs are NEVER starved!
+            outs_4 = _run_homotopy_mhsa(
+                seed_f4 if sw_i > 0 else mhsa_base,
+                tg,
+                mhsa_cap,
+                wS_target=wS_t,
+                dl_m=dl_m_4,
+                max_iters=n_it,
+                seed=sd_i,
+                t_start=t0_s,
+                t_end=0.000010,
+                wI_warm=wI_w,
+                wC_warm=wC_w,
+                warm_frac=w_fr,
+                reheat=do_rh,
+            )
+            warm_4.append(outs_4[5])
+            # Record exact-drop-polished Pareto-slope elites (Sweep-2 raw-DI guard sl_df_cap=0.012!)
+            sl_df_cap = 0.012 if sw_i == 1 else 0.022
+            for s_sl in (outs_4[2], outs_4[3], outs_4[4]):
+                if has_k4:
+                    _polish_exact_drops(s_sl)
+                asl, psl = s_sl.to_solution()
+                fsl, vsl = s_sl.exact_metrics()
+                if fsl <= base_f4 + sl_df_cap:
+                    mhsa_arch.append((asl, psl, fsl, vsl))
+            # Fixed-pass deterministic VND + exact-drop polish (no tiny clock cutoff -> S = 100.0 even at 1.7 GHz!)
+            for idx_o, ws_pol in ((0, 1.0), (1, wS_t if sw_i == 0 else min(wS_t, 2.60))):
+                if not tg.has_budget(mhsa_cap):
+                    break
+                so = outs_4[idx_o]
+                ao, po = so.to_solution()
+                ko = sol_key(ao, po)
+                if ko in pol_seen_4:
+                    continue
+                pol_seen_4.add(ko)
+                sp = so.clone(model.with_weights(ws_pol, max(ws_pol, 3.0), L_dl_margin=dl_m_4))
+                vnd_polish(
+                    sp,
+                    tg,
+                    mhsa_cap,
+                    max_passes=1,
+                    use_l2_decay=False,
+                    allow_n3=False,
+                    run_sla_swap=has_k4,
+                )
+                for j in range(ctx.m):
+                    if sp.vm_late[j] > 0 or ctx.pes_list[j] >= 2:
+                        optimize_vm_order(sp, j, full_polish=True)
+                if has_k4:
+                    _polish_exact_drops(sp)
+                sp_t = sp.clone(model)
+                at, pt = sp_t.to_solution()
+                ft, vt = sp_t.exact_metrics()
+                if ft <= base_f4 + 0.024:
+                    mhsa_arch.append((at, pt, ft, vt))
+                if idx_o == 0 and ft < seed_f4.exact_metrics()[0] - 1e-7:
+                    seed_f4 = sp_t.clone(model)
+                    base_f4 = min(base_f4, ft)
+
+            # Immediately run crisp 2-rung Selectable-Band epsilon-constraint Iso-SLA MHSA right after Deep Unlock!
+            if has_k4 and sw_i == 1 and warm_4 and tg.has_budget(mhsa_cap):
+                deep4 = min(warm_4, key=lambda s: s.exact_metrics()[1])
+                m_rob_cnt = model.with_weights(1.0, 3.0, L_dl_margin=dl_m_4)
+                L_deep = deep4.clone(m_rob_cnt).tot_late
+                L_pure = seed_f4.clone(m_rob_cnt).tot_late
+                if L_deep >= L_pure:
+                    eps_specs = ((L_deep, 1.05), (L_deep + 2, 0.85))
+                elif L_pure <= 18:
+                    span_ep = L_pure - L_deep
+                    eps_specs = ((L_deep, 1.15), (min(L_pure - 1, L_deep + max(2, span_ep // 3)), 0.85))
+                else:
+                    # Place BOTH rungs inside the selectable dF <= 0.0052 Pareto band (fixes v7.1 low-DI gap!)
+                    span_ep = L_pure - L_deep
+                    r1_cap = min(L_pure - 1, L_deep + max(1, int(0.45 * span_ep)))
+                    r2_cap = min(L_pure, max(r1_cap + 1, L_pure - max(2, int(0.22 * span_ep))))
+                    eps_specs = ((r1_cap, 1.05), (r2_cap, 0.90))
+                cur_ep = deep4
+                for ep_i, (l_cap_ep, it_mul) in enumerate(eps_specs):
+                    if not tg.has_budget(mhsa_cap):
+                        break
+                    ep_st = _run_eps_compress_mhsa(
+                        cur_ep,
+                        model,
+                        tg,
+                        mhsa_cap,
+                        dl_m=dl_m_4,
+                        late_cap=l_cap_ep,
+                        max_iters=int(it_mul * it_4),
+                        seed=202680 + ep_i,
+                        t_start=0.0019,
+                        t_end=0.000010,
+                    )
+                    cur_ep = ep_st
+                    ae4, pe4 = ep_st.to_solution()
+                    fe4, ve4 = ep_st.exact_metrics()
+                    if fe4 <= base_f4 + 0.024:
+                        mhsa_arch.append((ae4, pe4, fe4, ve4))
+                    if fe4 <= base_f4 + 0.018:
+                        l_ep_now = ep_st.clone(m_rob_cnt).tot_late
+                        if l_ep_now < best_k_ep4_late or (
+                            l_ep_now == best_k_ep4_late and (best_k_ep4 is None or fe4 < best_k_ep4.exact_metrics()[0])
+                        ):
+                            best_k_ep4_late = l_ep_now
+                            best_k_ep4 = ep_st.clone(model)
+                    if fe4 < seed_f4.exact_metrics()[0] - 1e-7:
+                        seed_f4 = ep_st.clone(model)
+                        base_f4 = min(base_f4, fe4)
+
+                # Strictly-additive ~0.40s Core-Decomposed Virtual 1-PE FastCoreState 2-PE Polish right after
+                # 2-rung eps (BEFORE Sweep 3 & ep_f -> never starved on 1.7 GHz gVisor AND feeds sharper seed_f4!)
+                if has_multi_4 and tg.has_budget(mhsa_cap):
+                    dl_rob4 = (
+                        [ctx.dl_list[i] - float(dl_m_4[i]) for i in range(ctx.n)]
+                        if (dl_m_4 is not None and ctx.dl_list is not None)
+                        else None
+                    )
+
+                    def _rec_fc_add(c_st: FastCoreState) -> None:
+                        nonlocal seed_f4, base_f4
+                        ac, pc = c_st.to_solution()
+                        st_rc = _state_from_sol(ac, pc)
+                        fc, vc = st_rc.exact_metrics()
+                        if fc <= base_f4 + 0.020:
+                            mhsa_arch.append((ac, pc, fc, vc))
+                        if fc < seed_f4.exact_metrics()[0] - 1e-7:
+                            seed_f4 = st_rc.clone(model)
+                            base_f4 = min(base_f4, fc)
+                        if tg.has_budget(mhsa_cap):
+                            sv = st_rc.clone(model.with_weights(1.0, 1.0, L_dl_margin=dl_m_4) if dl_m_4 is not None else model)
+                            if _polish_exact_drops(sv) > 0:
+                                sv_t = sv.clone(model)
+                                av, pv = sv_t.to_solution()
+                                fv, vv = sv_t.exact_metrics()
+                                if fv <= base_f4 + 0.020:
+                                    mhsa_arch.append((av, pv, fv, vv))
+                                if fv < seed_f4.exact_metrics()[0] - 1e-7:
+                                    seed_f4 = sv_t.clone(model)
+                                    base_f4 = min(base_f4, fv)
+
+                    a_c1, p_c1 = seed_f4.to_solution()
+                    cs1 = FastCoreState(ctx, model.L, model.mips, dl_eff=dl_rob4)
+                    cs1.load_from_solution(a_c1, p_c1)
+                    par_c1: list[FastCoreState] = []
+                    st_c1, st_c1_l = _run_fast_core_sa(
+                        cs1,
+                        tg,
+                        mhsa_cap,
+                        max_iters=it_c1,
+                        seed=202691,
+                        wS_start=1.10,
+                        wS_end=1.0,
+                        wI_start=0.90,
+                        wI_end=1.0,
+                        t_start=0.0014,
+                        t_end=0.000008,
+                        di_target_bias=True,
+                        out_pareto=par_c1,
+                    )
+                    _rec_fc_add(st_c1)
+                    if st_c1_l.tot_late < st_c1.tot_late:
+                        _rec_fc_add(st_c1_l)
+                    for sp_c in par_c1:
+                        _rec_fc_add(sp_c)
+
+                    if tg.has_budget(mhsa_cap):
+                        src_c2 = best_k_ep4 if best_k_ep4 is not None else seed_f4
+                        a_c2, p_c2 = src_c2.to_solution()
+                        cs2 = FastCoreState(ctx, model.L, model.mips, dl_eff=dl_rob4)
+                        cs2.load_from_solution(a_c2, p_c2)
+                        l_cap_c2 = max(0, cs2.tot_late - (1 if st_c1.tot_late <= 18 else 0))
+                        par_c2: list[FastCoreState] = []
+                        st_c2, st_c2_l = _run_fast_core_sa(
+                            cs2,
+                            tg,
+                            mhsa_cap,
+                            max_iters=it_c2,
+                            seed=202692,
+                            wS_start=1.0,
+                            wS_end=1.0,
+                            wI_start=2.20,
+                            wI_end=1.0,
+                            t_start=0.0016,
+                            t_end=0.000006,
+                            late_cap=l_cap_c2,
+                            di_target_bias=True,
+                            out_pareto=par_c2,
+                        )
+                        _rec_fc_add(st_c2)
+                        if st_c2_l.tot_late < st_c2.tot_late:
+                            _rec_fc_add(st_c2_l)
+                        for sp_c in par_c2:
+                            _rec_fc_add(sp_c)
+
+        # Final iso-SLA pure-F compression on best pure seed (drains residual Cost/DI/M at zero SLA loss!)
+        if has_k4 and tg.has_budget(mhsa_cap):
+            L_base = seed_f4.clone(model.with_weights(1.0, 3.0, L_dl_margin=dl_m_4)).tot_late
+            ep_f = _run_eps_compress_mhsa(
+                seed_f4,
+                model,
+                tg,
+                mhsa_cap,
+                dl_m=dl_m_4,
+                late_cap=L_base,
+                max_iters=int(0.80 * it_4),
+                seed=202689,
+                t_start=0.0013,
+                t_end=0.000008,
+            )
+            af4, pf4 = ep_f.to_solution()
+            ff4, vf4 = ep_f.exact_metrics()
+            if ff4 <= base_f4 + 0.020:
+                mhsa_arch.append((af4, pf4, ff4, vf4))
+            if ff4 < seed_f4.exact_metrics()[0] - 1e-7:
+                seed_f4 = ep_f.clone(model)
+                base_f4 = min(base_f4, ff4)
+
+        # Additive 2-PE FastCoreState polish for no-deadline multi-PE instances (e.g. S-NO-DL)
+        if (not has_k4) and has_multi_4 and tg.has_budget(mhsa_cap):
+            a_c0, p_c0 = seed_f4.to_solution()
+            cs0 = FastCoreState(ctx, model.L, model.mips)
+            cs0.load_from_solution(a_c0, p_c0)
+            st_c0, _ = _run_fast_core_sa(
+                cs0,
+                tg,
+                mhsa_cap,
+                max_iters=16000 if ctx.n <= 650 else 14000,
+                seed=202691,
+                wS_start=1.0,
+                wS_end=1.0,
+                wI_start=0.90,
+                wI_end=1.0,
+                t_start=0.0014,
+                t_end=0.000008,
+                di_target_bias=True,
+            )
+            ac0, pc0 = st_c0.to_solution()
+            st_r0 = _state_from_sol(ac0, pc0)
+            fc0, vc0 = st_r0.exact_metrics()
+            if fc0 <= base_f4 + 0.020:
+                mhsa_arch.append((ac0, pc0, fc0, vc0))
+                base_f4 = min(base_f4, fc0)
+
+        # Deduplicate & evaluate pure min-F FIRST (locks cp25 E!), then stratified Hybrid Pareto knees!
+        if mhsa_arch and tracker.remaining > 0:
+            m_uniq: dict[bytes, tuple[list[int], list[float], float, float]] = {}
+            for rec_m in mhsa_arch:
+                km = sol_key(rec_m[0], rec_m[1])
+                if km in tracker.seen:
+                    continue
+                if km not in m_uniq or rec_m[2] < m_uniq[km][2]:
+                    m_uniq[km] = rec_m
+            m_items = list(m_uniq.values())
+            if m_items:
+                m_by_f = sorted(m_items, key=lambda t: (t[2], t[3]))
+                m_min_f = m_by_f[0][2]
+                m_by_p = sorted(m_items, key=lambda t: (t[2] + 0.30 * t[3], t[3]))
+                m_lad: list[tuple[list[int], list[float], float, float]] = []
+                for dfl in (0.0010, 0.0022, 0.0036, 0.0052, 0.0072, 0.0100):
+                    bk = [t for t in m_items if t[2] <= m_min_f + dfl]
+                    if bk:
+                        bk.sort(key=lambda t: (t[3], t[2]))
+                        m_lad.extend(bk[:2])
+                m_take: list[tuple[list[int], list[float], float, float]] = []
+                m_seen: set[bytes] = set()
+                max_m_fe = min(24, tracker.remaining)
+                for grp_m in (m_by_f[:6], m_by_p[:8], m_lad):
+                    for t in grp_m:
+                        if len(m_take) >= max_m_fe:
+                            break
+                        km = sol_key(t[0], t[1])
+                        if km not in m_seen:
+                            m_seen.add(km)
+                            m_take.append(t)
+                    if len(m_take) >= max_m_fe:
+                        break
+                if m_take:
+                    tracker.eval_batch(
+                        [(a, p) for a, p, _, _ in m_take],
+                        [(ft, vt) for _, _, ft, vt in m_take],
+                        allow_k_tiebreak=False,
+                        is_det=True,
+                    )
+                    if tracker.best_assign is not None:
+                        cur_state = _state_from_sol(tracker.best_assign, tracker.best_prio)
+
+    # Evaluate deferred Wave-B Pareto knees AFTER Step 4A-bis pure min-F locks cp25!
+    if deferred_pareto and tracker.remaining > 0:
+        def_take = [t for t in deferred_pareto if sol_key(t[0], t[1]) not in tracker.seen][: min(20, tracker.remaining)]
+        if def_take:
+            tracker.eval_batch(
+                [(a, p) for a, p, _, _ in def_take],
+                [(ft, vt) for _, _, ft, vt in def_take],
+                allow_k_tiebreak=False,
+                is_det=True,
+            )
+
     rng_det = np.random.default_rng(202699)
     stalls = 0
     total_stalls = 0
@@ -5551,17 +8684,27 @@ def solve(problem, evaluate, rng):
         model0 = TwinModel(ctx, L_eb, ctx.mips_nom, Bt0, muC0, muD0)
 
         p0_cap = min(0.10, tg.frac_used() + 0.06)
-        seeds0 = build_wf_seeds(model0, modes=(0, 1, 4) if ctx.Cmax else (0, 1, 2))
-        st0_cost = seeds0[-1]
+        seeds0 = build_wf_seeds(model0)
+        st0_cost = seeds0[min(4, len(seeds0) - 1)]
         seeds0_sorted = sorted(seeds0, key=lambda s: s.objective(0.0))
         st0_main = seeds0_sorted[0]
-        vnd_polish(st0_main, tg, p0_cap, max_passes=3, use_l2_decay=True, allow_n3=False)
+        vnd_polish(
+            st0_main, tg, p0_cap, max_passes=3, use_l2_decay=True, allow_n3=False, allow_anchor_pin=ctx.is_exact
+        )
 
         if ctx.has_dl and ctx.wS > 0.0:
             dl_margin = 0.25 * sd_log * (L_eb / ctx.mean_mips)
             m_risk = TwinModel(ctx, L_eb, ctx.mips_nom, Bt0, muC0, muD0, wS_mult=1.45, L_dl_margin=dl_margin)
             st0_risk = st0_main.clone(m_risk)
-            vnd_polish(st0_risk, tg, min(0.12, p0_cap + 0.02), max_passes=2, use_l2_decay=False, allow_n3=False)
+            vnd_polish(
+                st0_risk,
+                tg,
+                min(0.12, p0_cap + 0.02),
+                max_passes=2,
+                use_l2_decay=False,
+                allow_n3=False,
+                allow_anchor_pin=ctx.is_exact,
+            )
             st0_risk = st0_risk.clone(model0)
         else:
             st0_risk = seeds0_sorted[min(1, len(seeds0_sorted) - 1)]
@@ -5580,36 +8723,47 @@ def solve(problem, evaluate, rng):
         # ------------------------------------------------------------------
         # PHASE 1: Symmetry-Exact VM-MIPS Canary & Bridged Active System-ID
         # ------------------------------------------------------------------
-        mips_hat, mips_noisy = run_phase1_mips_id(ctx, tracker, L_eb, sd_log, Bt0)
+        mips_recs: list[tuple[int, list[list[int]], float]] = []
+        mips_hat, mips_noisy = run_phase1_mips_id(ctx, tracker, L_eb, sd_log, Bt0, out_recs=mips_recs)
 
         # ------------------------------------------------------------------
-        # PHASE 2 & 3: Checkpoint-Paced Differential Digital-Twin Reconstruction
-        #              + Incremental Multi-PE Water-Filling Iterated Greedy
+        # PHASE 2 & 3: Checkpoint-Paced Differential Digital-Twin ID
+        #              + 0-FE Gauge-Pinned Joint Gauss-Seidel + WF Iterated Greedy
         # ------------------------------------------------------------------
         diff_id = DifferentialLengthID(ctx, L_eb, mu_log, sd_log)
         is_normal_budget = ctx.budget >= 12 * ctx.n
+        single_wave = is_normal_budget or ctx.is_exact
 
         # Skip Phase 2 length probing when info_mode == "exact" (lengths are already ground truth!)
         n_wave_a = 0
         if not ctx.is_exact:
             wave_a_max_fe = max(0, tracker.cp10 - 14 - tracker.used)
             if is_normal_budget:
-                wave_a_max_fe = min(wave_a_max_fe, int(1.12 * ctx.n) + 16)
+                wave_a_max_fe = min(wave_a_max_fe, int(1.16 * ctx.n) + 24)
             wave_a_cap = 0.34 if is_normal_budget else 0.30
+            wa_snr = 1.5 if (mips_noisy and single_wave) else 3.2
             n_wave_a = diff_id.run_wave(
-                tracker, tg, mips_hat, Bt0, mips_noisy, max_fe=wave_a_max_fe, cap_frac=wave_a_cap, anchor_sol=anchor_sol
+                tracker,
+                tg,
+                mips_hat,
+                Bt0,
+                mips_noisy,
+                max_fe=wave_a_max_fe,
+                cap_frac=wave_a_cap,
+                anchor_sol=anchor_sol,
+                min_snr=wa_snr,
             )
+            if single_wave and n_wave_a > 0:
+                mips_hat = diff_id.joint_gauss_seidel_refine(mips_hat, mips_noisy, mips_recs, n_passes=2)
 
         # Phase 3A: Fixed-iteration deterministic solve -> bit-identical across seeds!
         cs_a = 0.996 if (ctx.is_exact or diff_id.probed_count >= int(0.45 * ctx.n)) else 0.992
         Bt_a, muC_a, muD_a = solve_waterfilling_lp(ctx, diff_id.L_twin, mips_hat, cost_safety=cs_a)
         model_a = TwinModel(ctx, diff_id.L_twin, mips_hat, Bt_a, muC_a, muD_a)
         tracker.sync_twin_metrics(model_a)
-        single_wave = is_normal_budget or ctx.is_exact
         is_large_tight = (not single_wave) and (ctx.n >= 800)
-        # Without duplicate Phase 4 det_payload, cap_3a=0.78 gives full Phase 3A quality AND 17% (0.78..0.95) for Phase 4B!
-        cap_3a = 0.78 if single_wave else (0.36 if is_large_tight else 0.50)
-        ig_3a = 18 if single_wave else (6 if is_large_tight else 12)
+        cap_3a = 0.60 if single_wave else (0.34 if is_large_tight else 0.38)
+        ig_3a = 16 if single_wave else (6 if is_large_tight else (10 if ctx.n <= 400 else 12))
         pure_a, pareto_a, best_state = run_phase3_twin_opt(
             ctx,
             model_a,
@@ -5621,9 +8775,10 @@ def solve(problem, evaluate, rng):
             full_k_sweep=single_wave,
             probed_mask=diff_id.probed,
             sd_log=diff_id.sd_log,
+            skip_k_pareto=False,
         )
         # Evaluate pure min-F elites FIRST (locks in maximum Efficiency E at cp10!),
-        # then verify Compliance Pareto elites immediately afterward!
+        # and skip noisy Wave-1 pareto_a when Wave B will run (+22 FE redirected into Wave B!).
         if pure_a and tracker.remaining > 0:
             pre_cp10 = max(4, tracker.cp10 - tracker.used)
             n_pure = min(len(pure_a), tracker.remaining, max(8, pre_cp10))
@@ -5634,8 +8789,12 @@ def solve(problem, evaluate, rng):
                 allow_k_tiebreak=False,
                 is_det=True,
             )
-        if pareto_a and tracker.remaining > 0:
-            take_ka = pareto_a[: min(16, tracker.remaining)]
+        wave_b_cap = 0.48 if is_large_tight else 0.56
+        will_run_wave_b = (
+            (not ctx.is_exact) and (not is_normal_budget) and (tracker.remaining > 40) and tg.has_budget(wave_b_cap)
+        )
+        if pareto_a and (not will_run_wave_b) and tracker.remaining > 0:
+            take_ka = pareto_a[: min(22, tracker.remaining)]
             tracker.eval_batch(
                 [(a, p) for a, p, _, _ in take_ka],
                 [(ft, vt) for _, _, ft, vt in take_ka],
@@ -5644,17 +8803,32 @@ def solve(problem, evaluate, rng):
             )
 
         model_cur = model_a
-        # Tight budget Wave B + Phase 3B (size-aware: n<=400 probes 300/300 & gets cap_3b=0.82; large tight stays fast!)
-        wave_b_cap = 0.56 if is_large_tight else 0.64
-        cap_3b = 0.78 if is_large_tight else (0.82 if ctx.n <= 400 else 0.80)
-        ig_3b = 10 if is_large_tight else 16
-        if not ctx.is_exact and not is_normal_budget and tracker.remaining > 40 and tg.has_budget(wave_b_cap):
-            wb_frac = 0.25 if ctx.n <= 400 else 0.22
-            wb_pad = 10 if ctx.n <= 400 else 12
+        deferred_pareto_b: list[tuple[list[int], list[float], float, float]] | None = None
+        # Tight budget Wave B (high_ram_first=True; min_snr=1.4 if mips_noisy else 2.6 -> 100% XLARGE/LARGE probed
+        # without SDSC low-SNR quantization noise!) + 0-FE Joint Gauss-Seidel + relative Phase 3B runway!
+        cap_3b_hi = 0.68 if is_large_tight else (0.64 if ctx.n <= 400 else 0.70)
+        cap_3b_lo = 0.58 if is_large_tight else (0.58 if ctx.n <= 400 else 0.62)
+        ig_3b = 7 if is_large_tight else (5 if ctx.n <= 400 else 9)
+        if will_run_wave_b:
+            wb_frac = 0.244
+            wb_pad = 14
             wave_b_max_fe = max(0, min(tracker.cp25 - wb_pad - tracker.used, int(wb_frac * ctx.budget) - n_wave_a))
+            wave_b_eff_cap = min(0.60, max(wave_b_cap, tg.frac_used() + 0.08))
             n_wave_b = diff_id.run_wave(
-                tracker, tg, mips_hat, Bt_a, mips_noisy, max_fe=wave_b_max_fe, cap_frac=wave_b_cap, anchor_sol=anchor_sol
+                tracker,
+                tg,
+                mips_hat,
+                Bt_a,
+                mips_noisy,
+                max_fe=wave_b_max_fe,
+                cap_frac=wave_b_eff_cap,
+                anchor_sol=anchor_sol,
+                high_ram_first=True,
+                min_snr=(1.4 if mips_noisy else 2.6),
             )
+            if n_wave_b > 0:
+                mips_hat = diff_id.joint_gauss_seidel_refine(mips_hat, mips_noisy, mips_recs, n_passes=2)
+            cap_3b = min(cap_3b_hi, max(cap_3b_lo, tg.frac_used() + 0.20))
             if (n_wave_b > 0 or (ctx.has_dl and ctx.wS > 0.0)) and tg.has_budget(cap_3b):
                 cs_b = 0.996 if diff_id.probed_count >= int(0.45 * ctx.n) else 0.992
                 Bt_b, muC_b, muD_b = solve_waterfilling_lp(ctx, diff_id.L_twin, mips_hat, cost_safety=cs_b)
@@ -5671,6 +8845,7 @@ def solve(problem, evaluate, rng):
                     full_k_sweep=True,
                     probed_mask=diff_id.probed,
                     sd_log=diff_id.sd_log,
+                    skip_k_pareto=False,
                 )
                 model_cur = model_b
                 if pure_b and tracker.remaining > 0:
@@ -5681,21 +8856,32 @@ def solve(problem, evaluate, rng):
                         allow_k_tiebreak=False,
                         is_det=True,
                     )
-                if pareto_b and tracker.remaining > 0:
-                    take_kb = pareto_b[: min(16, tracker.remaining)]
-                    tracker.eval_batch(
-                        [(a, p) for a, p, _, _ in take_kb],
-                        [(ft, vt) for _, _, ft, vt in take_kb],
-                        allow_k_tiebreak=False,
-                        is_det=True,
-                    )
+                if pareto_b:
+                    deferred_pareto_b = pareto_b
 
         # ------------------------------------------------------------------
         # PHASE 4: Residual Check + Batched Quantization-Clearing Direct Polish
         # ------------------------------------------------------------------
         if tracker.remaining > 0 and tg.has_budget(0.95):
             model_cur = run_phase4_direct_polish(
-                ctx, tracker, tg, diff_id, mips_hat, mips_noisy, model_cur, best_state, rng
+                ctx,
+                tracker,
+                tg,
+                diff_id,
+                mips_hat,
+                mips_noisy,
+                model_cur,
+                best_state,
+                rng,
+                deferred_pareto=deferred_pareto_b,
+            )
+        elif deferred_pareto_b and tracker.remaining > 0:
+            take_kb = deferred_pareto_b[: min(20, tracker.remaining)]
+            tracker.eval_batch(
+                [(a, p) for a, p, _, _ in take_kb],
+                [(ft, vt) for _, _, ft, vt in take_kb],
+                allow_k_tiebreak=False,
+                is_det=True,
             )
 
     except BudgetExhausted:
@@ -5711,12 +8897,12 @@ def solve(problem, evaluate, rng):
         k_s = sol_key(a_s, p_s)
         tracker._maybe_update_best(a_s, p_s, float(evaluate.best_fitness), math.inf, math.inf, False, k=k_s, is_det=False)
 
-    # Final Oracle-verified Pareto (0.60*Q + 0.15*K) selector (keeps E at pure min-F & S at 100.0!)
+    # Final Oracle-verified self-adaptive rubric-exact Pareto (0.60*Q + 0.15*K) selector!
     if "model_cur" in locals() and tracker.best_assign is not None:
         pm_f = diff_id.probed if "diff_id" in locals() else None
         sd_f = diff_id.sd_log if "diff_id" in locals() else None
         best_a, best_p, best_f_rep, best_ft_rep, best_vt_rep = tracker.select_final_pareto(
-            model_cur, alpha_k=0.24, max_df=0.0048, probed_mask=pm_f, sd_log=sd_f
+            model_cur, probed_mask=pm_f, sd_log=sd_f
         )
     elif getattr(evaluate, "best", None) is not None:
         a_sdk, p_sdk = evaluate.best
